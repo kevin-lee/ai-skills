@@ -2,8 +2,18 @@ package aiskills.cli.commands
 
 import OverwritePrompt.{BulkDecision, OverwriteChoice}
 import aiskills.cli.CliDefaults
-import aiskills.core.utils.{AgentsMd, Dirs, SkillFiles, SkillHash, SkillMetadata, Skills, TerminalWidth, Yaml}
-import aiskills.core.{Agent, Skill, SkillLocation, SkillSourceMetadata, SyncOptions, given}
+import aiskills.core.utils.{
+  AgentsMd,
+  Dirs,
+  SkillFiles,
+  SkillGroups,
+  SkillHash,
+  SkillMetadata,
+  Skills,
+  TerminalWidth,
+  Yaml
+}
+import aiskills.core.{Agent, GroupName, Skill, SkillLayout, SkillLocation, SkillSourceMetadata, SyncOptions, given}
 import cats.syntax.all.*
 import cue4s.*
 import extras.scala.io.syntax.color.*
@@ -25,9 +35,14 @@ object Sync {
           // Specific skill(s)
           val sourceSkills = Skills.findSkillsByAgent(from, sourceLocation)
 
-          val (notFound, found) = options.skillNames.partitionMap { name =>
-            sourceSkills.find(_.name === name).toRight(name)
+          // Each name is `skill`, `group:skill` or `group`.
+          val (notFound, foundLists) = options.skillNames.partitionMap { name =>
+            SkillGroups.resolveRef(name, sourceSkills).leftMap {
+              case SkillGroups.SkillRefError.NotFound(input) => input
+              case error @ SkillGroups.SkillRefError.Ambiguous(_, _) => SkillGroups.renderRefError(error)
+            }
           }
+          val found                  = foundLists.flatten.distinctBy(_.path)
 
           if notFound.nonEmpty then {
             System
@@ -105,45 +120,62 @@ object Sync {
               effectiveLocations.foldLeft((count, bulk)) {
                 case ((count, bulk), targetLocation) =>
                   val targetDir  = Dirs.getSkillsDir(to, targetLocation)
-                  val targetPath = targetDir / s.name
+                  val targetPath = SkillGroups.skillPath(targetDir, Agent.groupLayout(to), s.group, s.name)
 
                   def doSync(): Int = {
                     if os.exists(targetPath) then {
-                      println(s"Overwriting: ${s.name} (all existing files and folders will be removed)".dim)
+                      println(s"Overwriting: ${s.qualifiedName} (all existing files and folders will be removed)".dim)
                       os.remove.all(targetPath)
                     } else ()
-                    os.makeDir.all(targetDir)
+                    prepareTargetDir(targetDir, to, s)
                     SkillFiles.copyWithoutGit(s.path, targetPath, replaceExisting = true)
                     dropProjectCheckedAt(targetPath, targetLocation)
+                    recordGroup(targetPath, s.group)
                     println(
-                      s"\u2705 Synced: ${s.name} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
+                      s"\u2705 Synced: ${s.qualifiedName} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
                     )
                     count + 1
                   }
 
-                  if !os.exists(targetPath) then {
-                    os.makeDir.all(targetDir)
+                  val clash   = SkillGroups.folderClash(targetDir, Agent.groupLayout(to), s.group, s.name)
+                  val foreign = SkillGroups.foreignSkill(targetPath, s.group, sourceOrigin(s))
+
+                  if clash.isDefined then {
+                    clash.foreach(c => System.err.println(s"Error: ${SkillGroups.renderFolderClash(c)}".red))
+                    (count, bulk)
+                  } else if !os.exists(targetPath) then {
+                    prepareTargetDir(targetDir, to, s)
                     SkillFiles.copyWithoutGit(s.path, targetPath, replaceExisting = true)
                     dropProjectCheckedAt(targetPath, targetLocation)
+                    recordGroup(targetPath, s.group)
                     println(
-                      s"\u2705 Synced: ${s.name} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
+                      s"\u2705 Synced: ${s.qualifiedName} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
                     )
                     (count + 1, bulk)
-                  } else if yes then (doSync(), bulk)
+                  } else if yes then foreign match {
+                    case Some(existing) =>
+                      System
+                        .err
+                        .println(
+                          s"Warning: Skipped: '${s.qualifiedName}' clashes with '$existing' in ${Dirs.displayPath(targetPath / os.up)}. --yes does not replace a skill of another group.".yellow
+                        )
+                      (count, bulk)
+                    case None => (doSync(), bulk)
+                  }
                   else
                     bulk match {
                       case BulkDecision.OverwriteAll =>
                         (doSync(), bulk)
 
                       case BulkDecision.SkipAll =>
-                        println(s"Skipped: ${s.name}".yellow)
+                        println(s"Skipped: ${s.qualifiedName}".yellow)
                         (count, bulk)
 
                       case BulkDecision.Undecided =>
                         val pathLabel = Dirs.displaySkillsDir(to, targetLocation)
                         OverwritePrompt.askOverwriteChoice(
-                          s.name,
-                          s"Skill '${s.name}' already exists in ${to.toString} (${targetLocation.toString.toLowerCase}): $pathLabel. What would you like to do?",
+                          s.qualifiedName,
+                          s"Skill '${s.qualifiedName}' already exists in ${to.toString} (${targetLocation.toString.toLowerCase}): $pathLabel. What would you like to do?",
                         ) match {
                           case Left(code) => sys.exit(code)
 
@@ -151,14 +183,18 @@ object Sync {
                             (doSync(), BulkDecision.Undecided)
 
                           case Right(OverwriteChoice.No) =>
-                            println(s"Skipped: ${s.name}".yellow)
+                            println(s"Skipped: ${s.qualifiedName}".yellow)
                             (count, BulkDecision.Undecided)
 
                           case Right(OverwriteChoice.Rename) =>
-                            OverwritePrompt.askNewSkillName(s.name, targetDir) match {
+                            OverwritePrompt.askNewSkillName(
+                              s.qualifiedName,
+                              targetPath / os.up,
+                              Install.renameSuggestion(Agent.groupLayout(to), s.group, s.name),
+                            ) match {
                               case Left(code) => sys.exit(code)
                               case Right(newName) =>
-                                syncSkillWithRename(s.path, targetDir, newName, to, targetLocation)
+                                syncSkillWithRename(s.path, targetPath / os.up, newName, to, targetLocation)
                                 (count + 1, BulkDecision.Undecided)
                             }
 
@@ -166,7 +202,7 @@ object Sync {
                             (doSync(), BulkDecision.OverwriteAll)
 
                           case Right(OverwriteChoice.NoToAll) =>
-                            println(s"Skipped: ${s.name}".yellow)
+                            println(s"Skipped: ${s.qualifiedName}".yellow)
                             (count, BulkDecision.SkipAll)
                         }
                     }
@@ -209,45 +245,62 @@ object Sync {
             effectiveLocations.foldLeft((count, bulk)) {
               case ((count, bulk), targetLocation) =>
                 val targetDir  = Dirs.getSkillsDir(to, targetLocation)
-                val targetPath = targetDir / s.name
+                val targetPath = SkillGroups.skillPath(targetDir, Agent.groupLayout(to), s.group, s.name)
 
                 def doSync(): Int = {
                   if os.exists(targetPath) then {
-                    println(s"Overwriting: ${s.name} (all existing files and folders will be removed)".dim)
+                    println(s"Overwriting: ${s.qualifiedName} (all existing files and folders will be removed)".dim)
                     os.remove.all(targetPath)
                   } else ()
-                  os.makeDir.all(targetDir)
+                  prepareTargetDir(targetDir, to, s)
                   SkillFiles.copyWithoutGit(s.path, targetPath, replaceExisting = true)
                   dropProjectCheckedAt(targetPath, targetLocation)
+                  recordGroup(targetPath, s.group)
                   println(
-                    s"\u2705 Synced: ${s.name} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
+                    s"\u2705 Synced: ${s.qualifiedName} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
                   )
                   count + 1
                 }
 
-                if !os.exists(targetPath) then {
-                  os.makeDir.all(targetDir)
+                val clash   = SkillGroups.folderClash(targetDir, Agent.groupLayout(to), s.group, s.name)
+                val foreign = SkillGroups.foreignSkill(targetPath, s.group, sourceOrigin(s))
+
+                if clash.isDefined then {
+                  clash.foreach(c => System.err.println(s"Error: ${SkillGroups.renderFolderClash(c)}".red))
+                  (count, bulk)
+                } else if !os.exists(targetPath) then {
+                  prepareTargetDir(targetDir, to, s)
                   SkillFiles.copyWithoutGit(s.path, targetPath, replaceExisting = true)
                   dropProjectCheckedAt(targetPath, targetLocation)
+                  recordGroup(targetPath, s.group)
                   println(
-                    s"\u2705 Synced: ${s.name} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
+                    s"\u2705 Synced: ${s.qualifiedName} -> ${to.toString} (${targetLocation.toString.toLowerCase})".green
                   )
                   (count + 1, bulk)
-                } else if yes then (doSync(), bulk)
+                } else if yes then foreign match {
+                  case Some(existing) =>
+                    System
+                      .err
+                      .println(
+                        s"Warning: Skipped: '${s.qualifiedName}' clashes with '$existing' in ${Dirs.displayPath(targetPath / os.up)}. --yes does not replace a skill of another group.".yellow
+                      )
+                    (count, bulk)
+                  case None => (doSync(), bulk)
+                }
                 else
                   bulk match {
                     case BulkDecision.OverwriteAll =>
                       (doSync(), bulk)
 
                     case BulkDecision.SkipAll =>
-                      println(s"Skipped: ${s.name}".yellow)
+                      println(s"Skipped: ${s.qualifiedName}".yellow)
                       (count, bulk)
 
                     case BulkDecision.Undecided =>
                       val pathLabel = Dirs.displaySkillsDir(to, targetLocation)
                       OverwritePrompt.askOverwriteChoice(
-                        s.name,
-                        s"Skill '${s.name}' already exists in ${to.toString} (${targetLocation.toString.toLowerCase}): $pathLabel. What would you like to do?",
+                        s.qualifiedName,
+                        s"Skill '${s.qualifiedName}' already exists in ${to.toString} (${targetLocation.toString.toLowerCase}): $pathLabel. What would you like to do?",
                       ) match {
                         case Left(code) => sys.exit(code)
 
@@ -255,14 +308,18 @@ object Sync {
                           (doSync(), BulkDecision.Undecided)
 
                         case Right(OverwriteChoice.No) =>
-                          println(s"Skipped: ${s.name}".yellow)
+                          println(s"Skipped: ${s.qualifiedName}".yellow)
                           (count, BulkDecision.Undecided)
 
                         case Right(OverwriteChoice.Rename) =>
-                          OverwritePrompt.askNewSkillName(s.name, targetDir) match {
+                          OverwritePrompt.askNewSkillName(
+                            s.qualifiedName,
+                            targetPath / os.up,
+                            Install.renameSuggestion(Agent.groupLayout(to), s.group, s.name),
+                          ) match {
                             case Left(code) => sys.exit(code)
                             case Right(newName) =>
-                              syncSkillWithRename(s.path, targetDir, newName, to, targetLocation)
+                              syncSkillWithRename(s.path, targetPath / os.up, newName, to, targetLocation)
                               (count + 1, BulkDecision.Undecided)
                           }
 
@@ -270,7 +327,7 @@ object Sync {
                           (doSync(), BulkDecision.OverwriteAll)
 
                         case Right(OverwriteChoice.NoToAll) =>
-                          println(s"Skipped: ${s.name}".yellow)
+                          println(s"Skipped: ${s.qualifiedName}".yellow)
                           (count, BulkDecision.SkipAll)
                       }
                   }
@@ -350,6 +407,26 @@ object Sync {
     }
 
   /** Sync a skill under a new name (rename flow). */
+  /** The metadata of a skill, to tell a resync of the same skill from a clash. */
+  private def sourceOrigin(skill: Skill): Option[SkillSourceMetadata] =
+    SkillMetadata.readSkillMetadata(skill.path)
+
+  /** Create the target skills folder, and the group manifest when the target agent uses the plugin layout. */
+  private def prepareTargetDir(targetDir: os.Path, to: Agent, skill: Skill): Unit = {
+    os.makeDir.all(targetDir)
+    (Agent.groupLayout(to), skill.group) match {
+      case (SkillLayout.PluginDir, Some(group)) => SkillGroups.ensureGroupManifest(targetDir, group)
+      case (SkillLayout.PluginDir, None) | (SkillLayout.Flat, _) => ()
+    }
+  }
+
+  /** Keep the group in the copied `.aiskills.json` when the source has it only in its plugin folder. */
+  private def recordGroup(targetPath: os.Path, group: Option[GroupName]): Unit =
+    SkillMetadata.readSkillMetadata(targetPath).foreach { meta =>
+      if meta.group.isEmpty && group.isDefined then SkillMetadata.writeSkillMetadata(targetPath, meta.withGroup(group))
+      else ()
+    }
+
   private def syncSkillWithRename(
     sourcePath: os.Path,
     targetDir: os.Path,
@@ -478,7 +555,7 @@ object Sync {
               val desc =
                 if s.description.length > maxDescLen then s.description.take(maxDescLen - 3) + "..."
                 else s.description
-              s"${s.name.padTo(namePadLen, ' ')} $desc"
+              s"${s.qualifiedName.padTo(namePadLen, ' ')} $desc"
             }
 
             val selectedSkills = {
@@ -486,7 +563,7 @@ object Sync {
               val result = Prompts.sync.use { prompts =>
                 prompts.run(CliDefaults.mandatoryMultiChoiceAllSelected("Select skills to sync", skillLabels)) match {
                   case Completion.Finished(selectedLabels) =>
-                    sourceSkills.filter(s => selectedLabels.exists(_.startsWith(s.name))).asRight
+                    sourceSkills.filter(s => selectedLabels.exists(_.startsWith(s"${s.qualifiedName} "))).asRight
                   case Completion.Fail(CompletionError.Interrupted) =>
                     println("\n\nCancelled by user".yellow)
                     0.asLeft

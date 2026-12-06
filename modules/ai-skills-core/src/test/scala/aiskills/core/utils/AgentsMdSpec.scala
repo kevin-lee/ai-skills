@@ -1,6 +1,6 @@
 package aiskills.core.utils
 
-import aiskills.core.{Agent, Skill, SkillLocation}
+import aiskills.core.{Agent, GroupName, Skill, SkillLocation}
 import hedgehog.*
 import hedgehog.runner.*
 
@@ -10,6 +10,7 @@ object AgentsMdSpec extends Properties {
     example("generateSkillsXml: generates valid XML for skills", testGenerateXml),
     example("generateSkillsXml: includes usage instructions", testUsageInstructions),
     example("generateSkillsXml: generates empty section for empty array", testEmptySkills),
+    example("generateSkillsXml: shows a grouped skill as group:name", testGroupedSkillName),
     example("parseCurrentSkills: parses skill names from content", testParseSkills),
     example("parseCurrentSkills: returns empty for no skills", testParseEmpty),
     example("parseCurrentSkills: handles malformed XML gracefully", testParseMalformed),
@@ -314,6 +315,18 @@ object AgentsMdSpec extends Properties {
         Result.assert(!cleaned.contains("<!-- Skills section removed -->")),
         Result.assert(cleaned.contains("Some other content.")),
         Result.assert(cleaned.contains("# AGENTS")),
+      )
+    )
+  }
+
+  private def testGroupedSkillName: Result = {
+    val grouped =
+      Skill("review", "Review", SkillLocation.Project, Agent.Claude, os.pwd / "review", Some(GroupName("grp")))
+    val xml     = AgentsMd.generateSkillsXml(List(grouped))
+    Result.all(
+      List(
+        Result.assert(xml.contains("<name>grp:review</name>")),
+        AgentsMd.parseCurrentSkills(xml) ==== List("grp:review"),
       )
     )
   }

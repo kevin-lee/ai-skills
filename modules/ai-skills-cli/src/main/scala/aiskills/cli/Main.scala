@@ -188,6 +188,8 @@ object Main {
           |  aiskills read commit --agent claude,cursor --project       # Project, Claude + Cursor
           |  aiskills read commit --agent all --project                 # Project, all agents
           |  aiskills read commit --agent all --project --global        # Both scopes, all agents
+          |  aiskills read document-skills:pdf                          # A skill in a group (group:skill)
+          |  aiskills read document-skills                              # All skills in a group
           |""".stripMargin,
       ) {
         val names   = Opts.arguments[String](metavar = "skill-names").orEmpty
@@ -444,6 +446,8 @@ object Main {
           |  aiskills remove commit --agent claude --project --global  # Both scopes, Claude
           |  aiskills remove commit --agent all --project              # Project, all agents
           |  aiskills remove commit --agent all --project --global     # Everywhere, all agents
+          |  aiskills remove document-skills:pdf --project             # A skill in a group (group:skill)
+          |  aiskills remove document-skills --project                 # All skills in a group
           |  aiskills remove commit --agent claude --project -y        # Skip confirmation
           |""".stripMargin,
       ) {
