@@ -1,6 +1,6 @@
 package aiskills.core.utils
 
-import aiskills.core.{Agent, Skill, SkillLocation}
+import aiskills.core.{Agent, GroupName, Skill, SkillLocation}
 import hedgehog.*
 import hedgehog.runner.*
 
@@ -20,6 +20,7 @@ object LocalSearchSpec extends Properties {
     example("fuzzySearch: filters out zero-score results", testFiltersZeroScore),
     example("fuzzySearch: trims and lowercases query", testTrimsQuery),
     example("fuzzySearch: multiple skills with different scores", testMultipleSkills),
+    example("fuzzySearch: group:name matches a grouped skill", testGroupedName),
   )
 
   private def skill(name: String, description: String): Skill =
@@ -161,6 +162,17 @@ object LocalSearchSpec extends Properties {
         results(1).score ==== 80,
         results(2).skill.name ==== "auto-commit",
         results(2).score ==== 60,
+      )
+    )
+  }
+
+  private def testGroupedName: Result = {
+    val grouped =
+      Skill("review", "Review code", SkillLocation.Project, Agent.Claude, os.pwd / "review", Some(GroupName("grp")))
+    Result.all(
+      List(
+        LocalSearch.fuzzySearch("grp:review", List(grouped)).map(_.score) ==== List(100),
+        LocalSearch.fuzzySearch("grp", List(grouped)).map(_.score) ==== List(80),
       )
     )
   }

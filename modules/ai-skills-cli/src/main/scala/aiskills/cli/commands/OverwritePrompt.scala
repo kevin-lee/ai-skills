@@ -53,15 +53,17 @@ object OverwritePrompt {
     }
   }
 
+  /** Ask for a new skill name. `suggested` is the default, for example `group-skill` for a grouped skill. */
   def askNewSkillName(
     originalName: String,
     targetDir: os.Path,
+    suggested: String,
   ): Either[Int, String] = {
     aiskills.cli.SigintHandler.install()
     Prompts.sync.use { prompts =>
       prompts.text(
         s"Enter new name for '$originalName'",
-        _.default(s"$originalName-copy")
+        _.default(suggested)
           .validate { name =>
             SkillNameValidation
               .validateWithTarget(name, targetDir)

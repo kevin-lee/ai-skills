@@ -29,14 +29,16 @@ object LocalSearch {
   }
 
   private def scoreSkill(query: String, skill: Skill): Int = {
-    val name = skill.name.toLowerCase
     val desc = skill.description.toLowerCase
 
-    val nameScore =
+    def scoreName(name: String): Int =
       if name === query then 100
       else if name.startsWith(query) then 80
       else if name.contains(query) then 60
       else 0
+
+    // A grouped skill matches by its plain name and by group:name.
+    val nameScore = math.max(scoreName(skill.name.toLowerCase), scoreName(skill.qualifiedName.toLowerCase))
 
     val descScore =
       if desc.contains(query) then 30

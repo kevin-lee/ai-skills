@@ -143,7 +143,7 @@ object ListCmd {
       val pathLabel     = Dirs.displaySkillsDir(skill.agent, skill.location)
       val locationLabel =
         s"(${skill.location.toString.toLowerCase}, ${skill.agent.toString})".blue + s": $pathLabel".dim
-      println(s"  ${skill.name.padTo(25, ' ').bold} $locationLabel")
+      println(s"  ${skill.qualifiedName.padTo(25, ' ').bold} $locationLabel")
       SkillDisplay.renderInfoBlock(skill.path)
       println(s"    ${skill.description.dim}\n")
     }
