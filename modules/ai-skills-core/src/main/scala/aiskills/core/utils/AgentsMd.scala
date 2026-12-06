@@ -23,7 +23,7 @@ object AgentsMd {
         // scalafix:off DisableSyntax.noXml
         val skillElem: Elem =
           <skill>
-            <name>{s.name}</name>
+            <name>{s.qualifiedName}</name>
             <description>{s.description}</description>
             <location>{s.location.toString.toLowerCase}</location>
             <agent>{s.agent.toString.toLowerCase}</agent>

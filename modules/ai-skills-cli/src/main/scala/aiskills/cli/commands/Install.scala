@@ -7,9 +7,11 @@ import aiskills.core.utils.{
   Dirs,
   MarketplaceSkills,
   SkillFiles,
+  SkillGroups,
   SkillHash,
   SkillMdFinder,
   SkillMetadata,
+  Skills,
   Yaml
 }
 import aiskills.core.{*, given}
@@ -203,6 +205,7 @@ object Install {
       } do {
         val isProject = location === SkillLocation.Project
         val targetDir = Dirs.getSkillsDir(agent, location)
+        val layout    = Agent.groupLayout(agent)
 
         val locationDisplay =
           if isProject then s"project (${Dirs.displaySkillsDir(agent, location)})".blue
@@ -226,26 +229,28 @@ object Install {
 
         resolvedSource match {
           case ResolvedSource.Local(localPath, sourceInfo) =>
-            installFromLocal(localPath, targetDir, isProject, options, sourceInfo)
+            installFromLocal(localPath, targetDir, layout, isProject, options, sourceInfo)
 
           case ResolvedSource.Git(repoDir, repoUrl, skillSubpath, sourceInfo) =>
             if skillSubpath.nonEmpty then installSpecificSkill(
               repoDir,
               skillSubpath,
               targetDir,
+              layout,
               isProject,
               options,
               sourceInfo
             )
             else {
               val repoName = getRepoName(repoUrl)
-              installFromRepo(repoDir, targetDir, isProject, options, repoName, sourceInfo)
+              installFromRepo(repoDir, targetDir, layout, isProject, options, repoName, sourceInfo)
             }
         }
 
         AgentsMd.updateAgentsMdForAgent(agent, location)
       }
 
+      printCodexDuplicateWarning(deduped.kept)
       printPostInstallHints(locations)
     } finally {
       resolvedSource.cleanup()
@@ -353,6 +358,29 @@ object Install {
   private def displayInstallLocation(path: os.Path): String =
     Dirs.displayPath(path) + Dirs.envVarAnnotationFor(path).fold("")(varName => s" (from $$$varName)")
 
+  /** Codex reads both its own skills folder and the Universal folder. A grouped skill in both is listed twice by
+    * Codex: as `<group>:<skill>` from `.codex/skills` and as `<skill>` from `.agents/skills`.
+    */
+  private def printCodexDuplicateWarning(targets: List[(Agent, SkillLocation)]): Unit =
+    targets
+      .collect { case (Agent.Codex, location) => location }
+      .filter(location => targets.contains((Agent.Universal, location)))
+      .foreach { location =>
+        val duplicates = SkillGroups.codexDuplicates(
+          Skills.findSkillsByAgent(Agent.Codex, location),
+          Skills.findSkillsByAgent(Agent.Universal, location),
+        )
+        if duplicates.nonEmpty then {
+          val names = duplicates.map(_.qualifiedName).distinct.sorted.mkString(", ")
+          System
+            .err
+            .println(
+              s"\n\u26a0\ufe0f  Warning: Codex reads both .codex/skills and .agents/skills (${location.toString.toLowerCase}). It can list these skills twice, as group:skill and as skill: $names".yellow
+            )
+          System.err.println("   Install grouped skills for Codex or for Universal, not both, to avoid this.".dim)
+        } else ()
+      }
+
   private def printPostInstallHints(locations: Set[SkillLocation]): Unit = {
     println(s"\n${"Read skill:".dim} ${"aiskills read <skill-name>".cyan}")
     if locations.contains(SkillLocation.Project) then println(
@@ -364,6 +392,7 @@ object Install {
   private def installFromLocal(
     localPath: os.Path,
     targetDir: os.Path,
+    layout: SkillLayout,
     isProject: Boolean,
     options: InstallOptions,
     sourceInfo: InstallSourceInfo,
@@ -377,7 +406,7 @@ object Install {
     } else {
       val skillMdPath = localPath / "SKILL.md"
       if os.exists(skillMdPath) then installSingleLocalSkill(localPath, targetDir, isProject, options, sourceInfo)
-      else installFromRepo(localPath, targetDir, isProject, options, none[String], sourceInfo)
+      else installFromRepo(localPath, targetDir, layout, isProject, options, none[String], sourceInfo)
     }
   }
 
@@ -399,27 +428,40 @@ object Install {
       val targetPath = targetDir / skillName
       val metadata   = buildLocalMetadata(sourceInfo, skillDir, localSourceHash(skillDir))
 
-      resolveConflict(skillName, targetPath, targetDir, isProject, options.yes) match {
-        case ConflictResolution.Skip =>
-          println(s"Skipped: $skillName".yellow)
+      SkillGroups.folderClash(targetDir, SkillLayout.Flat, none[GroupName], skillName) match {
+        case Some(clash) =>
+          System.err.println(s"Error: ${SkillGroups.renderFolderClash(clash)}".red)
+        case None =>
+          resolveConflict(
+            skillName,
+            targetPath,
+            targetDir,
+            s"$skillName-copy",
+            SkillGroups.foreignSkill(targetPath, none[GroupName], metadata.some),
+            isProject,
+            options.yes,
+          ) match {
+            case ConflictResolution.Skip =>
+              println(s"Skipped: $skillName".yellow)
 
-        case ConflictResolution.Overwrite | ConflictResolution.NoConflict =>
-          os.makeDir.all(targetDir)
-          if !isPathInside(targetPath, targetDir) then {
-            System.err.println("Security error: Installation path outside target directory".red)
-            throw SkillInstallException(1) // scalafix:ok DisableSyntax.throw
-          } else {
-            SkillFiles.copyWithoutGit(skillDir, targetPath, replaceExisting = true)
-            SkillMetadata.writeInstalledSkillMetadata(targetPath, metadata)
+            case ConflictResolution.Overwrite | ConflictResolution.NoConflict =>
+              os.makeDir.all(targetDir)
+              if !isPathInside(targetPath, targetDir) then {
+                System.err.println("Security error: Installation path outside target directory".red)
+                throw SkillInstallException(1) // scalafix:ok DisableSyntax.throw
+              } else {
+                SkillFiles.copyWithoutGit(skillDir, targetPath, replaceExisting = true)
+                SkillMetadata.writeInstalledSkillMetadata(targetPath, metadata)
 
-            println(s"\u2705 Installed: $skillName".green)
-            println(s"   Location: ${displayInstallLocation(targetPath)}")
+                println(s"\u2705 Installed: $skillName".green)
+                println(s"   Location: ${displayInstallLocation(targetPath)}")
+              }
+
+            case ConflictResolution.Rename(newName) =>
+              installSkillWithRename(skillDir, targetDir, newName, metadata)
+              println(s"\u2705 Installed: $skillName as $newName".green)
+              println(s"   Location: ${displayInstallLocation(targetDir / newName)}")
           }
-
-        case ConflictResolution.Rename(newName) =>
-          installSkillWithRename(skillDir, targetDir, newName, metadata)
-          println(s"\u2705 Installed: $skillName as $newName".green)
-          println(s"   Location: ${displayInstallLocation(targetDir / newName)}")
       }
     }
   }
@@ -428,6 +470,7 @@ object Install {
     repoDir: os.Path,
     skillSubpath: String,
     targetDir: os.Path,
+    layout: SkillLayout,
     isProject: Boolean,
     options: InstallOptions,
     sourceInfo: InstallSourceInfo,
@@ -444,31 +487,50 @@ object Install {
         System.err.println("Error: Invalid SKILL.md (missing YAML frontmatter)".red)
         throw SkillInstallException(1) // scalafix:ok DisableSyntax.throw
       } else {
-        val skillName  = skillSubpath.split("/").last
-        val targetPath = targetDir / skillName
-        val metadata   = buildGitMetadata(sourceInfo, skillSubpath, gitSourceHash(repoDir, skillSubpath))
+        val skillName    = skillSubpath.split("/").last
+        val sourceGroups = SkillGroups.detectSourceGroups(repoDir, List(skillDir))
+        printGroupWarnings(sourceGroups.warnings)
+        val group        = sourceGroups.byDir.get(skillDir)
+        val displayName  = SkillGroups.qualifiedName(group, skillName)
+        val targetPath   = SkillGroups.skillPath(targetDir, layout, group, skillName)
+        val metadata     =
+          buildGitMetadata(sourceInfo, skillSubpath, gitSourceHash(repoDir, skillSubpath)).withGroup(group)
 
-        resolveConflict(skillName, targetPath, targetDir, isProject, options.yes) match {
-          case ConflictResolution.Skip =>
-            println(s"Skipped: $skillName".yellow)
+        SkillGroups.folderClash(targetDir, layout, group, skillName) match {
+          case Some(clash) =>
+            System.err.println(s"Error: ${SkillGroups.renderFolderClash(clash)}".red)
+          case None =>
+            resolveConflict(
+              displayName,
+              targetPath,
+              targetPath / os.up,
+              renameSuggestion(layout, group, skillName),
+              SkillGroups.foreignSkill(targetPath, group, metadata.some),
+              isProject,
+              options.yes,
+            ) match {
+              case ConflictResolution.Skip =>
+                println(s"Skipped: $displayName".yellow)
 
-          case ConflictResolution.Overwrite | ConflictResolution.NoConflict =>
-            os.makeDir.all(targetDir)
-            if !isPathInside(targetPath, targetDir) then {
-              System.err.println("Security error: Installation path outside target directory".red)
-              throw SkillInstallException(1) // scalafix:ok DisableSyntax.throw
-            } else {
-              SkillFiles.copyWithoutGit(skillDir, targetPath, replaceExisting = true)
-              SkillMetadata.writeInstalledSkillMetadata(targetPath, metadata)
+              case ConflictResolution.Overwrite | ConflictResolution.NoConflict =>
+                os.makeDir.all(targetDir)
+                if !isPathInside(targetPath, targetDir) then {
+                  System.err.println("Security error: Installation path outside target directory".red)
+                  throw SkillInstallException(1) // scalafix:ok DisableSyntax.throw
+                } else {
+                  ensureGroupFolder(targetDir, layout, group)
+                  SkillFiles.copyWithoutGit(skillDir, targetPath, replaceExisting = true)
+                  SkillMetadata.writeInstalledSkillMetadata(targetPath, metadata)
 
-              println(s"\u2705 Installed: $skillName".green)
-              println(s"   Location: ${displayInstallLocation(targetPath)}")
+                  println(s"\u2705 Installed: $displayName".green)
+                  println(s"   Location: ${displayInstallLocation(targetPath)}")
+                }
+
+              case ConflictResolution.Rename(newName) =>
+                installSkillWithRename(skillDir, targetPath / os.up, newName, metadata)
+                println(s"\u2705 Installed: $displayName as $newName".green)
+                println(s"   Location: ${displayInstallLocation(targetPath / os.up / newName)}")
             }
-
-          case ConflictResolution.Rename(newName) =>
-            installSkillWithRename(skillDir, targetDir, newName, metadata)
-            println(s"\u2705 Installed: $skillName as $newName".green)
-            println(s"   Location: ${displayInstallLocation(targetDir / newName)}")
         }
       }
     }
@@ -477,6 +539,7 @@ object Install {
   private def installFromRepo(
     repoDir: os.Path,
     targetDir: os.Path,
+    layout: SkillLayout,
     isProject: Boolean,
     options: InstallOptions,
     repoName: Option[String],
@@ -491,7 +554,10 @@ object Install {
       description: String,
       targetPath: os.Path,
       size: Long,
-    )
+      group: Option[GroupName],
+    ) {
+      def displayName: String = SkillGroups.qualifiedName(group, skillName)
+    }
 
     val rootSkillInfos: List[SkillInfo] =
       if os.exists(rootSkillPath) then {
@@ -512,6 +578,7 @@ object Install {
               description = Yaml.extractYamlField(content, "description"),
               targetPath = targetDir / skillName,
               size = getDirectorySize(repoDir),
+              group = none[GroupName],
             )
           )
         }
@@ -527,6 +594,9 @@ object Install {
           System.err.println("Error: No SKILL.md files found in repository".red)
           throw SkillInstallException(1) // scalafix:ok DisableSyntax.throw
         } else {
+          val sourceGroups = SkillGroups.detectSourceGroups(repoDir, skillDirs)
+          printGroupWarnings(sourceGroups.warnings)
+
           val fromDirs = skillDirs.flatMap { skillDir =>
             val skillMdPath = skillDir / "SKILL.md"
             val content     = os.read(skillMdPath)
@@ -536,9 +606,10 @@ object Install {
               val skillName   = skillDir.last
               val subpath     = skillDir.relativeTo(repoDir).toString
               val description = Yaml.extractYamlField(content, "description")
-              val targetPath  = targetDir / skillName
+              val group       = sourceGroups.byDir.get(skillDir)
+              val targetPath  = SkillGroups.skillPath(targetDir, layout, group, skillName)
               val size        = getDirectorySize(skillDir)
-              SkillInfo(skillDir, skillName, subpath, description, targetPath, size).some
+              SkillInfo(skillDir, skillName, subpath, description, targetPath, size, group).some
             }
           }
 
@@ -555,7 +626,7 @@ object Install {
     val skillsToInstall: List[SkillInfo] =
       if !options.yes && skillInfos.length > 1 then {
         val labels = skillInfos.map { info =>
-          skillLabel(info.skillName, info.subpath, info.size)
+          skillLabel(info.displayName, info.subpath, info.size)
         }
 
         aiskills.cli.SigintHandler.install()
@@ -581,6 +652,8 @@ object Install {
         skillInfos
 
     if skillsToInstall.nonEmpty then {
+      val skippedClashes = List.newBuilder[String]
+
       val (installedCount, _) =
         skillsToInstall.foldLeft((0, BulkDecision.Undecided: BulkDecision)) {
           case ((count, bulk), info) =>
@@ -588,7 +661,7 @@ object Install {
               if os.exists(info.targetPath) then {
                 val existingSubpath = existingSubpathLabel(info.targetPath)
                 println(
-                  s"Replacing: ${skillNameWithSubpath(info.skillName, existingSubpath)} -> ${skillNameWithSubpath(info.skillName, info.subpath)}".dim
+                  s"Replacing: ${skillNameWithSubpath(SkillGroups.existingSkillName(info.targetPath), existingSubpath)} -> ${skillNameWithSubpath(info.displayName, info.subpath)}".dim
                 )
                 os.remove.all(info.targetPath)
               } else ()
@@ -597,17 +670,24 @@ object Install {
                 System.err.println("Security error: Installation path outside target directory".red)
                 count
               } else {
+                ensureGroupFolder(targetDir, layout, info.group)
                 SkillFiles.copyWithoutGit(info.skillDir, info.targetPath, replaceExisting = true)
                 SkillMetadata.writeInstalledSkillMetadata(
                   info.targetPath,
-                  buildMetadataFromSource(sourceInfo, info.skillDir, repoDir),
+                  buildMetadataFromSource(sourceInfo, info.skillDir, repoDir).withGroup(info.group),
                 )
-                println(s"\u2705 Installed: ${skillNameWithSubpath(info.skillName, info.subpath)}".green)
+                println(s"\u2705 Installed: ${skillNameWithSubpath(info.displayName, info.subpath)}".green)
                 count + 1
               }
             }
 
-            if !os.exists(info.targetPath) then {
+            val incoming = buildMetadataFromSource(sourceInfo, info.skillDir, repoDir)
+            val clash    = SkillGroups.folderClash(targetDir, layout, info.group, info.skillName)
+
+            if clash.isDefined then {
+              clash.foreach(c => System.err.println(s"Error: ${SkillGroups.renderFolderClash(c)}".red))
+              (count, bulk)
+            } else if !os.exists(info.targetPath) then {
               // No conflict — check marketplace warning and install
               if !isProject && MarketplaceSkills.anthropicMarketplaceSkills.contains(info.skillName) then {
                 System
@@ -624,31 +704,40 @@ object Install {
                 System.err.println("Security error: Installation path outside target directory".red)
                 (count, bulk)
               } else {
+                ensureGroupFolder(targetDir, layout, info.group)
                 SkillFiles.copyWithoutGit(info.skillDir, info.targetPath, replaceExisting = true)
                 SkillMetadata.writeInstalledSkillMetadata(
                   info.targetPath,
-                  buildMetadataFromSource(sourceInfo, info.skillDir, repoDir),
+                  buildMetadataFromSource(sourceInfo, info.skillDir, repoDir).withGroup(info.group),
                 )
-                println(s"\u2705 Installed: ${skillNameWithSubpath(info.skillName, info.subpath)}".green)
+                println(s"\u2705 Installed: ${skillNameWithSubpath(info.displayName, info.subpath)}".green)
                 (count + 1, bulk)
               }
-            } else if options.yes then (doInstall(), bulk)
+            } else if options.yes then SkillGroups.foreignSkill(info.targetPath, info.group, incoming.some) match {
+              case Some(existing) =>
+                printForeignClash(info.displayName, existing, info.targetPath / os.up)
+                skippedClashes += s"${info.displayName} (clashes with $existing)"
+                (count, bulk)
+              case None => (doInstall(), bulk)
+            }
             else
               bulk match {
                 case BulkDecision.OverwriteAll =>
                   (doInstall(), bulk)
 
                 case BulkDecision.SkipAll =>
-                  println(s"Skipped: ${skillNameWithSubpath(info.skillName, info.subpath)}".yellow)
+                  println(s"Skipped: ${skillNameWithSubpath(info.displayName, info.subpath)}".yellow)
                   (count, bulk)
 
                 case BulkDecision.Undecided =>
                   val existingSubpath = existingSubpathLabel(info.targetPath)
-                  println(s"   Existing: ${skillNameWithSubpath(info.skillName, existingSubpath)}".dim)
-                  println(s"   New:      ${skillNameWithSubpath(info.skillName, info.subpath)}".dim)
+                  println(
+                    s"   Existing: ${skillNameWithSubpath(SkillGroups.existingSkillName(info.targetPath), existingSubpath)}".dim
+                  )
+                  println(s"   New:      ${skillNameWithSubpath(info.displayName, info.subpath)}".dim)
                   OverwritePrompt.askOverwriteChoice(
-                    info.skillName,
-                    s"Skill '${info.skillName}' already exists. Replace with '${skillNameWithSubpath(info.skillName, info.subpath)}'?",
+                    info.displayName,
+                    s"Skill '${info.displayName}' already exists. Replace with '${skillNameWithSubpath(info.displayName, info.subpath)}'?",
                   ) match {
                     case Left(code) =>
                       throw SkillInstallException(code) // scalafix:ok DisableSyntax.throw
@@ -657,22 +746,26 @@ object Install {
                       (doInstall(), BulkDecision.Undecided)
 
                     case Right(OverwriteChoice.No) =>
-                      println(s"Skipped: ${skillNameWithSubpath(info.skillName, info.subpath)}".yellow)
+                      println(s"Skipped: ${skillNameWithSubpath(info.displayName, info.subpath)}".yellow)
                       (count, BulkDecision.Undecided)
 
                     case Right(OverwriteChoice.Rename) =>
-                      OverwritePrompt.askNewSkillName(info.skillName, targetDir) match {
+                      OverwritePrompt.askNewSkillName(
+                        info.displayName,
+                        info.targetPath / os.up,
+                        renameSuggestion(layout, info.group, info.skillName),
+                      ) match {
                         case Left(code) =>
                           throw SkillInstallException(code) // scalafix:ok DisableSyntax.throw
                         case Right(newName) =>
                           installSkillWithRename(
                             info.skillDir,
-                            targetDir,
+                            info.targetPath / os.up,
                             newName,
-                            buildMetadataFromSource(sourceInfo, info.skillDir, repoDir),
+                            buildMetadataFromSource(sourceInfo, info.skillDir, repoDir).withGroup(info.group),
                           )
                           println(
-                            s"\u2705 Installed: ${skillNameWithSubpath(info.skillName, info.subpath)} as $newName".green
+                            s"\u2705 Installed: ${skillNameWithSubpath(info.displayName, info.subpath)} as $newName".green
                           )
                           (count + 1, BulkDecision.Undecided)
                       }
@@ -681,13 +774,20 @@ object Install {
                       (doInstall(), BulkDecision.OverwriteAll)
 
                     case Right(OverwriteChoice.NoToAll) =>
-                      println(s"Skipped: ${skillNameWithSubpath(info.skillName, info.subpath)}".yellow)
+                      println(s"Skipped: ${skillNameWithSubpath(info.displayName, info.subpath)}".yellow)
                       (count, BulkDecision.SkipAll)
                   }
               }
         }
 
       println(s"\n\u2705 Installation complete: $installedCount skill(s) installed".green)
+
+      val skipped = skippedClashes.result()
+      if skipped.nonEmpty then {
+        System.err.println(s"\nSkipped ${skipped.length} skill(s) because of a name clash with --yes:".yellow)
+        skipped.foreach(line => System.err.println(s"  - $line".yellow))
+        System.err.println("  Run the install without --yes and select Rename to keep both.".dim)
+      } else ()
     } else ()
   }
 
@@ -766,11 +866,16 @@ object Install {
     skillName: String,
     targetPath: os.Path,
     targetDir: os.Path,
+    renameDefault: String,
+    foreign: Option[String],
     isProject: Boolean,
     skipPrompt: Boolean,
   ): ConflictResolution = {
     if os.exists(targetPath) then {
-      if skipPrompt then {
+      if skipPrompt && foreign.isDefined then {
+        foreign.foreach(existing => printForeignClash(skillName, existing, targetDir))
+        ConflictResolution.Skip
+      } else if skipPrompt then {
         println(s"Overwriting: $skillName (all existing files and folders will be removed)".dim)
         os.remove.all(targetPath)
         ConflictResolution.Overwrite
@@ -791,7 +896,7 @@ object Install {
                 os.remove.all(targetPath)
                 ConflictResolution.Overwrite.asRight
               } else if selected.contains("Rename") then {
-                OverwritePrompt.askNewSkillName(skillName, targetDir) match {
+                OverwritePrompt.askNewSkillName(skillName, targetDir, renameDefault) match {
                   case Left(code) => code.asLeft
                   case Right(newName) => ConflictResolution.Rename(newName).asRight
                 }
@@ -820,6 +925,32 @@ object Install {
   }
 
   /** Install a skill under a new name (rename flow). */
+  /** Warn that `--yes` skipped a skill because another group's skill uses its folder. */
+  private def printForeignClash(incoming: String, existing: String, dir: os.Path): Unit = {
+    System
+      .err
+      .println(
+        s"Warning: Skipped: '$incoming' clashes with '$existing' in ${Dirs.displayPath(dir)}. --yes does not replace a skill of another group.".yellow
+      )
+  }
+
+  private def printGroupWarnings(warnings: List[String]): Unit =
+    warnings.foreach(w => System.err.println(s"Warning: $w".yellow))
+
+  /** Write the plugin manifest of a group folder when the agent uses the plugin layout. */
+  private def ensureGroupFolder(targetDir: os.Path, layout: SkillLayout, group: Option[GroupName]): Unit =
+    (layout, group) match {
+      case (SkillLayout.PluginDir, Some(g)) => SkillGroups.ensureGroupManifest(targetDir, g)
+      case (SkillLayout.PluginDir, None) | (SkillLayout.Flat, _) => ()
+    }
+
+  /** The default new name on Rename: `group-skill` for a grouped skill in a flat folder, else `skill-copy`. */
+  private[commands] def renameSuggestion(layout: SkillLayout, group: Option[GroupName], skillName: String): String =
+    (layout, group) match {
+      case (SkillLayout.Flat, Some(g)) => s"${g.value}-$skillName"
+      case (SkillLayout.PluginDir, _) | (SkillLayout.Flat, None) => s"$skillName-copy"
+    }
+
   private def installSkillWithRename(
     sourceDir: os.Path,
     targetDir: os.Path,

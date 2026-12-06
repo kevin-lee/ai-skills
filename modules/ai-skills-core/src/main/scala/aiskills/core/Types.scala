@@ -57,6 +57,16 @@ object Agent {
       .find(_.toString.equalsIgnoreCase(s))
       .toRight(s"Invalid Agent: $s. Valid agents: ${all.map(_.toString.toLowerCase).mkString(", ")}")
 
+  /** The layout for a grouped skill in this agent's skills folder. Claude Code and Codex read a plugin folder in
+    * their skills folder and show `<group>:<skill>`. Tested with Claude Code 2.1.337 and Codex 0.174.0.
+    */
+  def groupLayout(agent: Agent): SkillLayout =
+    agent match {
+      case Agent.Claude | Agent.Codex => SkillLayout.PluginDir
+      case Agent.Universal | Agent.Cursor | Agent.Antigravity | Agent.Gemini | Agent.Windsurf | Agent.Copilot =>
+        SkillLayout.Flat
+    }
+
   def needsAgentsMd(agent: Agent): Boolean =
     agent match {
       case Agent.Universal | Agent.Codex => true
@@ -102,14 +112,36 @@ final case class DedupedTargets(
 ) derives Eq,
       Show
 
+/** The name of a skill group, taken from the `name` of a plugin manifest in the source repo. */
+type GroupName = GroupName.Type
+object GroupName extends Newtype[String], CatsEqShow[String], CirceNewtypeCodec[String]
+
+/** How a skills folder stores a grouped skill.
+  *
+  *  - Flat: `<skills>/<skill>/`. The group is only in `.aiskills.json`.
+  *  - PluginDir: `<skills>/<group>/.claude-plugin/plugin.json` and `<skills>/<group>/skills/<skill>/`. Claude Code
+  *    and Codex show such a skill as `<group>:<skill>`.
+  */
+enum SkillLayout derives Eq, Show {
+  case Flat, PluginDir
+}
+
 final case class Skill(
   name: String,
   description: String,
   location: SkillLocation,
   agent: Agent,
   path: os.Path,
+  group: Option[GroupName] = none[GroupName],
 ) derives Eq,
       Show
+object Skill {
+  extension (skill: Skill) {
+
+    /** `group:name` for a grouped skill, or `name`. */
+    def qualifiedName: String = skill.group.fold(skill.name)(g => s"${g.value}:${skill.name}")
+  }
+}
 
 final case class SkillLocationInfo(
   path: os.Path,
@@ -240,6 +272,7 @@ final case class SkillSourceMetadata private (
   installedHash: Option[ContentHash], // Git tree hash of the installed files when aiskills last wrote them
   installedAt: String,
   checkedAt: Option[String], // Global skills only: when `update` last compared the source version
+  group: Option[GroupName], // The skill group from the source repo manifest. None means not grouped
 ) derives Eq,
       Show
 object SkillSourceMetadata {
@@ -265,6 +298,8 @@ object SkillSourceMetadata {
       skillSourceMetadata.copy(installedHash = hash)
 
     def withCheckedAt(at: Option[String]): SkillSourceMetadata = skillSourceMetadata.copy(checkedAt = at)
+
+    def withGroup(group: Option[GroupName]): SkillSourceMetadata = skillSourceMetadata.copy(group = group)
   }
 
   /** Canonicalize the repo-root subpath. `""`, `"."`, and whitespace-only all mean "repo root",
@@ -287,6 +322,7 @@ object SkillSourceMetadata {
     installedHash: Option[ContentHash],
     installedAt: String,
     checkedAt: Option[String],
+    group: Option[GroupName] = none[GroupName], // scalafix:ok DisableSyntax.defaultArgs
   ): SkillSourceMetadata =
     new SkillSourceMetadata(
       name,
@@ -302,6 +338,7 @@ object SkillSourceMetadata {
       installedHash,
       installedAt,
       checkedAt,
+      group,
     )
 
   private val derivedCodec: Codec.AsObject[SkillSourceMetadata] = Codec.AsObject.derived
@@ -325,6 +362,7 @@ object SkillSourceMetadata {
             m.installedHash,
             m.installedAt,
             m.checkedAt,
+            m.group,
           )
         ),
         derivedCodec,

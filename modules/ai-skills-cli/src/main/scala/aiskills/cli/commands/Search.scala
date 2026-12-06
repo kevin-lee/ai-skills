@@ -7,6 +7,7 @@ import aiskills.core.utils.{
   LocalSearch,
   MarketplaceSearch,
   SkillFiles,
+  SkillGroups,
   SkillHash,
   SkillMdFinder,
   SkillMetadata,
@@ -295,9 +296,9 @@ object Search {
     val installable = cloned.filter(_.skillMdPath.isDefined)
 
     val skillEntries = installable.map { c =>
-      val subpath     = c.skillDir.relativeTo(c.repoDir).toString
-      val installName = resolveInstallName(c.skillDir, c.repoDir, c.yamlName, c.result.skillId)
-      val sourceInfo  = InstallSourceInfo(
+      val subpath      = c.skillDir.relativeTo(c.repoDir).toString
+      val installName  = resolveInstallName(c.skillDir, c.repoDir, c.yamlName, c.result.skillId)
+      val sourceInfo   = InstallSourceInfo(
         source = c.result.source,
         sourceType = SkillSourceType.Git,
         repoUrl = c.actualRepoUrl.some,
@@ -306,7 +307,11 @@ object Search {
         commit = c.commit,
         localRoot = none[os.Path],
       )
-      val metadata    = Install.buildGitMetadata(sourceInfo, subpath, Install.gitSourceHash(c.repoDir, subpath))
+      val sourceGroups = SkillGroups.detectSourceGroups(c.repoDir, List(c.skillDir))
+      sourceGroups.warnings.foreach(w => System.err.println(s"Warning: $w".yellow))
+      val metadata     = Install
+        .buildGitMetadata(sourceInfo, subpath, Install.gitSourceHash(c.repoDir, subpath))
+        .withGroup(sourceGroups.byDir.get(c.skillDir))
       (c.skillDir, installName, metadata)
     }
 
@@ -410,11 +415,18 @@ object Search {
 
     val skillName     = installName
     val subpath       = metadata.subpath.getOrElse("")
-    val labeledName   = Install.skillNameWithSubpath(skillName, subpath)
-    val targetPath    = targetDir / skillName
+    val layout        = Agent.groupLayout(agent)
+    val displayName   = SkillGroups.qualifiedName(metadata.group, skillName)
+    val labeledName   = Install.skillNameWithSubpath(displayName, subpath)
+    val targetPath    = SkillGroups.skillPath(targetDir, layout, metadata.group, skillName)
+    val renameDir     = targetPath / os.up
     val locationLabel = s"(${location.toString.toLowerCase}, ${agent.toString})"
 
     os.makeDir.all(targetDir)
+    (layout, metadata.group) match {
+      case (SkillLayout.PluginDir, Some(g)) => SkillGroups.ensureGroupManifest(targetDir, g)
+      case (SkillLayout.PluginDir, None) | (SkillLayout.Flat, _) => ()
+    }
 
     val (installed, nextBulk) =
       if !Install.isPathInside(targetPath, targetDir) then {
@@ -436,11 +448,13 @@ object Search {
 
           case BulkDecision.Undecided =>
             val existingSubpath = Install.existingSubpathLabel(targetPath)
-            println(s"   Existing: ${Install.skillNameWithSubpath(skillName, existingSubpath)}".dim)
+            println(
+              s"   Existing: ${Install.skillNameWithSubpath(SkillGroups.existingSkillName(targetPath), existingSubpath)}".dim
+            )
             println(s"   New:      $labeledName".dim)
             OverwritePrompt.askOverwriteChoice(
-              skillName,
-              s"Skill '$skillName' already exists at $locationLabel. Replace with '$labeledName'?",
+              displayName,
+              s"Skill '$displayName' already exists at $locationLabel. Replace with '$labeledName'?",
             ) match {
               case Left(code) =>
                 sys.exit(code)
@@ -454,11 +468,15 @@ object Search {
                 (false, BulkDecision.Undecided)
 
               case Right(OverwriteChoice.Rename) =>
-                OverwritePrompt.askNewSkillName(skillName, targetDir) match {
+                OverwritePrompt.askNewSkillName(
+                  displayName,
+                  renameDir,
+                  Install.renameSuggestion(layout, metadata.group, skillName),
+                ) match {
                   case Left(code) =>
                     sys.exit(code)
                   case Right(newName) =>
-                    val newTargetPath = targetDir / newName
+                    val newTargetPath = renameDir / newName
                     SkillFiles.copyWithoutGit(skillDir, newTargetPath, replaceExisting = true)
                     val skillMdPath   = newTargetPath / "SKILL.md"
                     if os.exists(skillMdPath) then {
@@ -736,7 +754,7 @@ object Search {
     val labels = results.map { r =>
       val pathLabel     = Dirs.displaySkillsDir(r.skill.agent, r.skill.location)
       val locationLabel = s"(${r.skill.location.toString.toLowerCase}, ${r.skill.agent.toString}): $pathLabel"
-      s"${r.skill.name.padTo(25, ' ')} $locationLabel"
+      s"${r.skill.qualifiedName.padTo(25, ' ')} $locationLabel"
     }
 
     aiskills.cli.SigintHandler.install()
@@ -794,12 +812,12 @@ object Search {
         if idx > 0 then println(separator)
         val skillPath = skill.path / "SKILL.md"
         val content   = os.read(skillPath)
-        println(SkillDisplay.padLabel("Reading:").bold + s" ${skill.name.blue.bold}")
+        println(SkillDisplay.padLabel("Reading:").bold + s" ${skill.qualifiedName.blue.bold}")
         SkillDisplay.renderInfoBlock(skill.path)
         println()
         println(content)
         println()
-        println("Skill read:".bold + s" ${skill.name.blue.bold}")
+        println("Skill read:".bold + s" ${skill.qualifiedName.blue.bold}")
     }
 
   /** Action loop for local search: read / list / finish. */
@@ -831,7 +849,7 @@ object Search {
       val pathLabel     = Dirs.displaySkillsDir(skill.agent, skill.location)
       val locationLabel =
         s"(${skill.location.toString.toLowerCase}, ${skill.agent.toString})".blue + s": $pathLabel".dim
-      println(s"  ${skill.name.padTo(25, ' ').bold} $locationLabel")
+      println(s"  ${skill.qualifiedName.padTo(25, ' ').bold} $locationLabel")
       SkillDisplay.renderInfoBlock(skill.path)
       println(s"    ${skill.description.dim}\n")
     }

@@ -1,7 +1,7 @@
 package aiskills.cli.commands
 
 import aiskills.cli.CliDefaults
-import aiskills.core.utils.{Dirs, SkillNames, Skills, TerminalWidth}
+import aiskills.core.utils.{Dirs, SkillGroups, SkillNames, Skills, TerminalWidth}
 import aiskills.core.{Agent, ReadOptions, Skill, SkillLocation, SkillLocationInfo}
 import cats.syntax.all.*
 import cue4s.*
@@ -14,6 +14,21 @@ object Read {
 
   private val separator = generateSeparator('=')
 
+  /** The skills that `read` prints, the names that are not found, and the error messages for ambiguous names. */
+  final case class ReadTargets(resolved: List[Skill], missing: List[String], ambiguous: List[String])
+
+  /** Resolve each name (`skill`, `group:skill` or `group`) in the skills of the selected agents and locations. */
+  private[commands] def resolveReadTargets(names: List[String], inScope: List[Skill]): ReadTargets =
+    names.foldLeft(ReadTargets(Nil, Nil, Nil)) {
+      case (acc, name) =>
+        SkillGroups.resolveRef(name, inScope) match {
+          case Right(found) => acc.copy(resolved = acc.resolved ++ found)
+          case Left(SkillGroups.SkillRefError.NotFound(_)) => acc.copy(missing = acc.missing :+ name)
+          case Left(error @ SkillGroups.SkillRefError.Ambiguous(_, _)) =>
+            acc.copy(ambiguous = acc.ambiguous :+ SkillGroups.renderRefError(error))
+        }
+    }
+
   /** Read skill(s) to stdout — non-interactive mode (with flags). */
   def readSkill(skillNames: List[String], options: ReadOptions): Unit = {
     val names = SkillNames.normalizeSkillNames(skillNames)
@@ -24,28 +39,33 @@ object Read {
       val locations = options.locations.toList
       val agents    = options.agent.getOrElse(Nil)
 
-      val resolved = List.newBuilder[(String, SkillLocationInfo)]
-      val missing  = List.newBuilder[String]
+      val inScope = for {
+        agent    <- agents
+        location <- locations
+        skill    <- Skills.findSkillsByAgent(agent, location)
+      } yield skill
 
-      names.foreach { name =>
-        val found = for {
-          agent    <- agents
-          location <- locations
-          skillPath = Dirs.getSkillsDir(agent, location) / name / "SKILL.md"
-          if os.exists(skillPath)
-        } yield SkillLocationInfo(
+      val targets        = resolveReadTargets(names, inScope)
+      val resolvedSkills = targets.resolved
+      val missingList    = targets.missing
+      val ambiguousList  = targets.ambiguous
+
+      if ambiguousList.nonEmpty then {
+        ambiguousList.foreach(message => System.err.println(s"Error: $message"))
+        sys.exit(1)
+      } else ()
+
+      val resolved = resolvedSkills.map { skill =>
+        val skillPath = skill.path / "SKILL.md"
+        skill.qualifiedName -> SkillLocationInfo(
           path = skillPath,
-          baseDir = skillPath / os.up,
-          source = skillPath / os.up / os.up,
-          agent = agent,
-          location = location,
+          baseDir = skill.path,
+          source = skill.path / os.up,
+          agent = skill.agent,
+          location = skill.location,
         )
-
-        if found.isEmpty then missing += name
-        else found.foreach(skill => resolved += name -> skill)
       }
 
-      val missingList = missing.result()
       if missingList.nonEmpty then {
         System.err.println(s"Error: Skill(s) not found: ${missingList.mkString(", ")}")
         System.err.println()
@@ -65,7 +85,7 @@ object Read {
         sys.exit(1)
       } else ()
 
-      val resolvedList = resolved.result()
+      val resolvedList = resolved
       resolvedList.zipWithIndex.foreach {
         case ((name, skill), idx) =>
           if idx > 0 then println(separator)
@@ -137,12 +157,12 @@ object Read {
                               if idx > 0 then println(separator)
                               val skillPath = skill.path / "SKILL.md"
                               val content   = os.read(skillPath)
-                              println(SkillDisplay.padLabel("Reading:").bold + s" ${skill.name.blue.bold}")
+                              println(SkillDisplay.padLabel("Reading:").bold + s" ${skill.qualifiedName.blue.bold}")
                               SkillDisplay.renderInfoBlock(skill.path)
                               println()
                               println(content)
                               println()
-                              println("Skill read:".bold + s" ${skill.name.blue.bold}")
+                              println("Skill read:".bold + s" ${skill.qualifiedName.blue.bold}")
                           }
                         }
                     }
@@ -189,7 +209,7 @@ object Read {
     val labels = sorted.map { skill =>
       val pathLabel     = Dirs.displaySkillsDir(skill.agent, skill.location)
       val locationLabel = s"(${skill.location.toString.toLowerCase}, ${skill.agent.toString}): $pathLabel"
-      s"${skill.name.padTo(25, ' ')} $locationLabel"
+      s"${skill.qualifiedName.padTo(25, ' ')} $locationLabel"
     }
 
     aiskills.cli.SigintHandler.install()

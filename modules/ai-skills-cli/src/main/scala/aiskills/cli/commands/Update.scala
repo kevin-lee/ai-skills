@@ -6,7 +6,7 @@ import cats.*
 import cats.derived.*
 import cue4s.*
 import scala.util.Try
-import aiskills.core.utils.{Dirs, SkillFiles, SkillHash, SkillMetadata, SkillNames, Skills, Yaml}
+import aiskills.core.utils.{Dirs, SkillFiles, SkillGroups, SkillHash, SkillMetadata, SkillNames, Skills, Yaml}
 import cats.syntax.all.*
 import extras.scala.io.syntax.color.*
 
@@ -117,7 +117,7 @@ object Update {
 
   /** The skill part of a result line. */
   private[commands] def skillResultText(skill: Skill): String =
-    s"${skill.name} (${skill.location.toString.toLowerCase}, ${skill.agent.toString}): ${Dirs.displaySkillsDir(skill.agent, skill.location)}"
+    s"${skill.qualifiedName} (${skill.location.toString.toLowerCase}, ${skill.agent.toString}): ${Dirs.displaySkillsDir(skill.agent, skill.location)}"
 
   /** `checkedAt` is recorded for global skills only, so shared project directories do not change on every run. */
   private[commands] def checkedAtFor(location: SkillLocation, now: String): Option[String] = location match {
@@ -136,11 +136,15 @@ object Update {
     val scoped =
       if flagLocations.nonEmpty then skills.filter(s => flagLocations.contains(s.location)) else skills
     if requested.nonEmpty then {
-      val requestedSet = requested.toSet
-      ScopeTargets(
-        missing = requested.filterNot(name => scoped.exists(_.name === name)),
-        targets = scoped.filter(s => requestedSet.contains(s.name)),
-      )
+      // Each name is `skill`, `group:skill` or `group`. A name in more than one group is reported as missing.
+      val (missing, found) = requested.partitionMap { name =>
+        SkillGroups.resolveRef(name, scoped).leftMap {
+          case SkillGroups.SkillRefError.NotFound(input) => input
+          case SkillGroups.SkillRefError.Ambiguous(input, candidates) =>
+            s"$input (in more than one group: ${candidates.mkString(", ")})"
+        }
+      }
+      ScopeTargets(missing = missing, targets = found.flatten.distinct)
     } else ScopeTargets(missing = Nil, targets = scoped)
   }
 
@@ -373,13 +377,13 @@ object Update {
     noMeta.foreach {
       case (skill, _) =>
         printResult(ResultStatus.Skipped, skill, "no source metadata; re-install once to enable updates".some)
-        missingMetadata += skill.name
+        missingMetadata += skill.qualifiedName
     }
 
     gitNoUrl.foreach {
       case (skill, _) =>
         printResult(ResultStatus.Skipped, skill, "missing repo URL metadata".some)
-        missingRepoUrl += skill.name
+        missingRepoUrl += skill.qualifiedName
     }
 
     // Phase 3: Process local skills individually
@@ -389,13 +393,13 @@ object Update {
         localPath match {
           case None =>
             printResult(ResultStatus.Skipped, skill, "local source missing".some)
-            missingLocalSource += skill.name
+            missingLocalSource += skill.qualifiedName
           case Some(lp) if !os.exists(lp) =>
             printResult(ResultStatus.Skipped, skill, "local source missing".some)
-            missingLocalSource += skill.name
+            missingLocalSource += skill.qualifiedName
           case Some(lp) if !os.exists(lp / "SKILL.md") =>
             printResult(ResultStatus.Skipped, skill, "SKILL.md missing at local source".some)
-            missingLocalSkillFile += skill.name
+            missingLocalSkillFile += skill.qualifiedName
           case Some(lp) =>
             val latest  = SkillHash.sourceDirectoryHash(lp).toOption
             val current = SkillHash.directoryHash(skill.path).toOption
@@ -414,18 +418,18 @@ object Update {
                   .withCheckedAt(checkedAtFor(skill.location, now))
                 SkillMetadata.writeInstalledSkillMetadata(skill.path, updatedMeta)
                 printResult(ResultStatus.Updated, skill, versionChange(meta.sourceHash, latest).some)
-                updatedSkills += skill.name
-                if latest.isEmpty then versionUnknownSkills += skill.name else ()
+                updatedSkills += skill.qualifiedName
+                if latest.isEmpty then versionUnknownSkills += skill.qualifiedName else ()
 
               case UpdateDecision.UpToDate =>
                 recordSkip(skill, meta, meta)
                 printResult(ResultStatus.UpToDate, skill, none[String])
-                upToDateSkills += skill.name
+                upToDateSkills += skill.qualifiedName
 
               case UpdateDecision.KeepLocalChanges(source) =>
                 recordSkip(skill, meta, meta)
                 printResult(ResultStatus.LocalChanges, skill, localChangesDetail(source).some)
-                localChangedSkills += skill.name
+                localChangedSkills += skill.qualifiedName
             }
         }
     }
@@ -444,7 +448,7 @@ object Update {
                 val cloneUrl    = firstMeta.repoUrl.getOrElse(RepoUrl(firstSkill.name))
                 val repoSubDir  = parentTempDir / s"repo-$idx"
                 os.makeDir.all(repoSubDir)
-                val skillNames  = groupSkills.map { case (skill, _) => skill.name }
+                val skillNames  = groupSkills.map { case (skill, _) => skill.qualifiedName }
                 val skillsLabel = if skillNames.length > 1 then s" (${skillNames.length} skills)" else ""
 
                 // A recorded auth method is a hint: it only moves that method to the front of the chain.
@@ -467,7 +471,7 @@ object Update {
                 )
                 val labels      = groupSkills.map {
                   case (skill, _) =>
-                    s"${skill.name} (${skill.agent.toString}, ${skill.location.toString.toLowerCase}): ${skill.path}"
+                    s"${skill.qualifiedName} (${skill.agent.toString}, ${skill.location.toString.toLowerCase}): ${skill.path}"
                 }
                 resolveUpdateSource(request, labels, GitClone.cloneRepoWithUi, askSwitchToDefaultBranch) match {
                   case Left(UpdateSourceError.BranchRetained(branch)) =>
@@ -478,13 +482,13 @@ object Update {
                           skill,
                           s"branch '${branch.value}' missing - selection retained".some,
                         )
-                        retainedBranches += skill.name
+                        retainedBranches += skill.qualifiedName
                     }
                   case Left(UpdateSourceError.CloneFailed(_)) =>
                     groupSkills.foreach {
                       case (skill, _) =>
                         printResult(ResultStatus.Skipped, skill, "git clone failed".some)
-                        cloneFailures += skill.name
+                        cloneFailures += skill.qualifiedName
                     }
                   case Right(resolved) =>
                     val repoDir        =
@@ -500,7 +504,7 @@ object Update {
                             skill,
                             s"SKILL.md not found in repo at ${meta.subpath.getOrElse(".")}".some,
                           )
-                          missingRepoSkillFile += skill.name -> meta.subpath.getOrElse(".")
+                          missingRepoSkillFile += skill.qualifiedName -> meta.subpath.getOrElse(".")
                         } else {
                           val latest    = SkillHash.sourceGitTreeHash(repoDir, meta.subpath).toOption
                           val current   = SkillHash.directoryHash(skill.path).toOption
@@ -529,8 +533,8 @@ object Update {
                                     skill,
                                     versionChange(meta.sourceHash, latest).some,
                                   )
-                                  updatedSkills += skill.name
-                                  if latest.isEmpty then versionUnknownSkills += skill.name else ()
+                                  updatedSkills += skill.qualifiedName
+                                  if latest.isEmpty then versionUnknownSkills += skill.qualifiedName else ()
                                 case Left(error) =>
                                   val detail = error match {
                                     case GitUpdateError.PreparationFailed(message) =>
@@ -541,7 +545,7 @@ object Update {
                                       s"$message. Recover the installation from: $backup"
                                   }
                                   printResult(ResultStatus.Skipped, skill, detail.some)
-                                  updateFailures += skill.name
+                                  updateFailures += skill.qualifiedName
                               }
 
                             case UpdateDecision.UpToDate =>
@@ -554,7 +558,7 @@ object Update {
                                 recordSkip(skill, meta, refreshed)
                                 printResult(ResultStatus.UpToDate, skill, none[String])
                               }
-                              upToDateSkills += skill.name
+                              upToDateSkills += skill.qualifiedName
 
                             case UpdateDecision.KeepLocalChanges(source) =>
                               recordSkip(skill, meta, refreshed)
@@ -563,7 +567,7 @@ object Update {
                                 then s"${localChangesDetail(source)}, now tracking the default branch"
                                 else localChangesDetail(source)
                               printResult(ResultStatus.LocalChanges, skill, detail.some)
-                              localChangedSkills += skill.name
+                              localChangedSkills += skill.qualifiedName
                           }
                         }
                     }
