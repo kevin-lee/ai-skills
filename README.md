@@ -209,6 +209,42 @@ Skills installed by an older version of `aiskills` have no recorded version. The
 
 See https://ai-skills.kevinly.dev/docs/commands/update for the full details.
 
+## Skill groups
+
+Many skill repositories put their skills into groups with a plugin manifest. For example, `anthropics/skills` has the groups `document-skills` and `example-skills`. `aiskills install` keeps the group of each skill, and you can name a skill as `group:skill`.
+
+`aiskills` takes the group from the source repository:
+
+1. `.claude-plugin/marketplace.json`: each plugin gives its `name` to the skills in its `skills` list, or to all skills under its `source` folder.
+2. Otherwise, the nearest plugin manifest above the skill: `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json`, or a root `plugin.json` with the [Agent Plugins](https://agent-plugins.org) `$schema`.
+
+A skill with no manifest above it has no group. The group is recorded as `group` in `.aiskills.json`.
+
+How a grouped skill is installed depends on the agent:
+
+| Agent             | Installed as                                                     | Name in the agent |
+|-------------------|------------------------------------------------------------------|-------------------|
+| Claude, Codex     | `<group>/.claude-plugin/plugin.json` + `<group>/skills/<skill>/` | `group:skill`     |
+| All other agents  | `<skill>/`                                                       | `skill`           |
+
+Claude Code and Codex load such a group folder as a plugin, with no install step. A project group folder in `.claude/skills/` loads in Claude Code only after you accept the workspace trust dialog, and only when you start Claude Code in the project root.
+
+`read`, `remove`, `sync` and `update` accept 3 forms of a name:
+
+```bash
+aiskills read document-skills:pdf --agent claude --project  # One skill in a group
+aiskills read pdf --agent claude --project                  # The same skill, when no other group has a skill named pdf
+aiskills remove document-skills --agent all --project       # All skills in the group
+```
+
+A name that is in more than one group is an error that lists the choices, for example `one:review, two:review`. `list`, `search` and `AGENTS.md` show grouped skills as `group:skill`.
+
+Clashes:
+
+- In a flat folder, 2 groups can have a skill with the same name. Without `--yes`, `install` asks what to do, and `Rename` suggests `group-skill`. With `--yes`, `install` and `sync` skip the second skill, print a warning, and `install` lists the skipped skills at the end. Installing the same skill again still replaces it.
+- In the Claude and Codex directories, a group and a skill with the same name need the same folder. `install` and `sync` refuse such a skill or group with an error and change nothing.
+- Codex reads both `.codex/skills/` and `.agents/skills/`. If you install a grouped skill for both Codex and Universal, Codex can list it twice, and `install` warns about it.
+
 ## Git Authentication
 
 `install`, `update`, and `search` share one clone implementation. For a `github.com` repository, in any URL form (`https://github.com/...`, `git@github.com:...` or `git://github.com/...`), it escalates through the available authentication methods instead of giving up after the first failure:
@@ -273,6 +309,8 @@ Skills are searched in the following directories, in priority order:
 | 15       | `~/.codeium/windsurf/skills/`   | Global Windsurf                   |
 
 Global paths follow the environment variables in [Custom Global Config Locations](#custom-global-config-locations) when they are set. When the current directory is your home directory, the project entries are left out because they resolve to the same paths as the global ones.
+
+In the Claude and Codex directories, a grouped skill is in `<group>/skills/<skill>/` (see [Skill groups](#skill-groups)).
 
 Skills in multiple directories are all shown by `list`. For `read`, use `--agent` with `--project`/`--global` to target specific directories.
 
