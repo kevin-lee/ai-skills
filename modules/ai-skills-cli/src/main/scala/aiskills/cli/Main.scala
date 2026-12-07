@@ -36,6 +36,38 @@ object Main {
     }
   }
 
+  /** The options of `update`, parsed without running the command.
+    * It must be defined before `command`, which uses it while `Main` starts.
+    */
+  val updateOpts: Opts[Update.UpdateOptions] = {
+    val names          = Opts.arguments[String](metavar = "skill-names").orEmpty
+    val force          =
+      Opts.flag("force", "Update even when a skill is up to date or has local changes", short = "f").orFalse
+    val overwriteLocal =
+      Opts
+        .flag(
+          "overwrite-local",
+          "Overwrite the skills with local changes. Other skills are updated only when their source changed",
+        )
+        .orFalse
+    val project        = Opts.flag("project", "Update project skills only", short = "p").orFalse
+    val global         = Opts.flag("global", "Update global skills only", short = "g").orFalse
+
+    (names, force, overwriteLocal, project, global).mapN { (ns, f, o, p, g) =>
+      Update.UpdateOptions(
+        skillNames = ns,
+        mode =
+          if f then Update.UpdateMode.Force
+          else if o then Update.UpdateMode.OverwriteLocal
+          else Update.UpdateMode.Normal,
+        locations = Set.concat(
+          if p then Set(SkillLocation.Project) else Set.empty,
+          if g then Set(SkillLocation.Global) else Set.empty,
+        ),
+      )
+    }
+  }
+
   val command: Command[Unit] = buildCommand(
     name = "aiskills",
     header = """Universal skills loader for AI coding agents
@@ -299,7 +331,10 @@ object Main {
           |local path). When no skill names are given, all installed skills
           |are checked. A skill whose source folder has not changed is reported
           |as up to date and left untouched. Locally edited skills are not
-          |overwritten. Use --force to update regardless.
+          |overwritten. With terminal input, update asks for each locally
+          |edited skill: keep, overwrite, keep all remaining or overwrite all
+          |remaining. Use --overwrite-local to overwrite the locally edited
+          |skills without a prompt, and --force to update all skills regardless.
           |Skills without source metadata are skipped (re-install
           |them once to enable updates).
           |Recorded branches are followed. If a branch is confirmed missing,
@@ -315,6 +350,8 @@ object Main {
           |  aiskills update                              # Update all installed skills
           |  aiskills update commit                       # Update a single skill
           |  aiskills update commit review-pr             # Update specific skills
+          |  aiskills update --overwrite-local            # Overwrite locally edited skills, update the others normally
+          |  aiskills update --overwrite-local commit     # Overwrite the local changes of one skill
           |  aiskills update --force commit               # Update even if unchanged or locally edited
           |  aiskills update --project                    # Update project skills only
           |  aiskills update --global                     # Update global skills only
@@ -322,19 +359,7 @@ object Main {
           |  aiskills update --project --global           # Update both scopes without a prompt
           |""".stripMargin,
       ) {
-        val names   = Opts.arguments[String](metavar = "skill-names").orEmpty
-        val force   =
-          Opts.flag("force", "Update even when a skill is up to date or has local changes", short = "f").orFalse
-        val project = Opts.flag("project", "Update project skills only", short = "p").orFalse
-        val global  = Opts.flag("global", "Update global skills only", short = "g").orFalse
-
-        (names, force, project, global).mapN { (ns, f, p, g) =>
-          val locations: Set[SkillLocation] = Set.concat(
-            if p then Set(SkillLocation.Project) else Set.empty,
-            if g then Set(SkillLocation.Global) else Set.empty,
-          )
-          Update.updateSkills(ns, if f then Update.UpdateMode.Force else Update.UpdateMode.Normal, locations)
-        }
+        updateOpts.map(options => Update.updateSkills(options.skillNames, options.mode, options.locations))
       }
 
       val syncCommand =
