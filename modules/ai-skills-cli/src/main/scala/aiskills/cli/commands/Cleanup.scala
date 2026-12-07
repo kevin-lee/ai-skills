@@ -18,6 +18,9 @@ object Cleanup {
     case Ask, AssumeYes
   }
 
+  /** The parsed options of `aiskills cleanup`. An empty `locations` means no scope flag was given. */
+  final case class CleanupOptions(confirmation: Confirmation, locations: Set[SkillLocation]) derives Eq, Show
+
   /** Why `cleanup` could not tell whether the source still has a skill. */
   enum NotCheckedReason derives Eq, Show {
     case MissingRepoUrl
@@ -78,7 +81,7 @@ object Cleanup {
   }
 
   /** Check the source of each skill. Each repository and branch is cloned once. A missing branch is not switched. */
-  private def checkSources(
+  private[commands] def checkSources(
     managed: List[(Skill, SkillSourceMetadata)],
     interactivity: Interactivity,
     clone: CloneRequest => Either[CloneError, CloneSuccess],
