@@ -204,3 +204,136 @@ jobs:
 
           sbt \
             devOopsGitHubReleaseUploadArtifacts
+
+  # The release goes to kevin-lee/homebrew-tap as a pull request from the
+  # ai-skills/<version> branch, not a push to main, so it is reviewed and
+  # merged by hand. This job uses HOMEBREW_TAP_TOKEN, not GITHUB_TOKEN, because
+  # GITHUB_TOKEN cannot write to another repository.
+  homebrew-tap:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: native-gh-release
+    # brew style needs Homebrew.
+    runs-on: macos-latest
+    # HOMEBREW_TAP_TOKEN is an environment secret of `release`. Its deployment
+    # rule should allow only tags that match v*.
+    environment: release
+    steps:
+      - name: Require the tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::release environment secret HOMEBREW_TAP_TOKEN is not set"
+            exit 1
+          fi
+
+      # This repository, for scripts/update-formula.sh.
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kevin-lee/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      # One ai-skills tap PR at a time. The tap deletes a branch when its PR is
+      # merged, so an ai-skills/* branch that is still there is this release's
+      # branch from an earlier run, or an earlier release's PR that is open or
+      # was closed without merging. Both need a check by hand. If the job went
+      # on, it would fail at the push, or pin the wrong previous version and
+      # open a PR that conflicts with the open one.
+      - name: Require no pending ai-skills tap branch
+        run: |
+          set -euo pipefail
+          BRANCHES="$(git -C tap ls-remote --heads origin 'refs/heads/ai-skills/*' | awk '{print $2}' | sed 's|^refs/heads/||')"
+          if [ -n "$BRANCHES" ]; then
+            echo "::error::kevin-lee/homebrew-tap already has ai-skills branches. Merge or close their PRs and delete the branches, then re-run this job."
+            while IFS= read -r branch; do
+              echo "  - $branch"
+            done <<< "$BRANCHES"
+            exit 1
+          fi
+          echo "No pending ai-skills branch in kevin-lee/homebrew-tap."
+
+      # The published release assets are what brew downloads, so the checksums
+      # come from those files, not from the build jobs.
+      - name: Download the published binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "${NATIVE_BIN_NAME}-*" --dir release-assets
+          ls -la release-assets
+
+      - name: Update the formula
+        run: |
+          set -euo pipefail
+          scripts/update-formula.sh "${GITHUB_REF_NAME#v}" release-assets tap
+          git -C tap add Formula
+
+      # brew style finds formulae only inside a tap directory, so the checkout
+      # is linked into Homebrew's Taps folder under the real tap name. Only the
+      # changed formulae are checked, so older formulae cannot fail a release
+      # under newer RuboCop rules.
+      - name: Check the formula style
+        run: |
+          set -euo pipefail
+          TAP_DIR="$(brew --repository)/Library/Taps/kevin-lee/homebrew-tap"
+          mkdir -p "$(dirname "$TAP_DIR")"
+          rm -rf "$TAP_DIR"
+          ln -sfn "$GITHUB_WORKSPACE/tap" "$TAP_DIR"
+          NAMES=()
+          while IFS= read -r formula; do
+            NAMES+=("kevin-lee/tap/$(basename "$formula" .rb)")
+          done < <(git -C tap diff --cached --name-only -- Formula)
+          if [ "${#NAMES[@]}" -eq 0 ]; then
+            echo "No formula changes to check."
+            exit 0
+          fi
+          brew style --formula "${NAMES[@]}"
+
+      # The push has no --force, and an earlier step has checked that the
+      # branch does not exist. The PR is assigned to kevin-lee and has the `pr`
+      # label. Do not give it the `pr-pull` label. The tap's publish.yml runs
+      # brew pr-pull for that label, which is for bottled formulae.
+      - name: Commit, push the branch and open the PR
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd tap
+          if git diff --cached --quiet; then
+            echo "No formula changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          VERSION="${GITHUB_REF_NAME#v}"
+          PREVIOUS_FILE="$(git diff --cached --name-only --diff-filter=A -- 'Formula/ai-skills@*.rb' | sort -V | tail -n 1)"
+          PREVIOUS="$(basename "$PREVIOUS_FILE" .rb)"
+          PREVIOUS="${PREVIOUS#ai-skills@}"
+          TITLE="Update \`ai-skills\` to \`$VERSION\` and add versioned formula for \`$PREVIOUS\`"
+          git commit -m "$TITLE" -m "- \`ai-skills\`: \`$PREVIOUS\` => \`$VERSION\`"
+          BRANCH="ai-skills/$VERSION"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          RELEASE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          BODY_FILE="$RUNNER_TEMP/tap-pr-body.md"
+          # The backticks are literal Markdown for the PR body.
+          # shellcheck disable=SC2016
+          {
+            echo '## Changes'
+            echo
+            printf -- '- `ai-skills`: `%s` => `%s` ([release %s](%s))\n' "$PREVIOUS" "$VERSION" "$GITHUB_REF_NAME" "$RELEASE_URL"
+            echo
+            printf 'Add `Formula/ai-skills@%s.rb` so `%s` stays installable after the update.\n' "$PREVIOUS" "$PREVIOUS"
+            echo
+            echo '## Verification'
+            echo
+            echo '- The `sha256` values come from the 5 binaries downloaded from the published release'
+            echo '- `brew style --formula` on the changed formulae - no offenses'
+            echo '- `brew audit` and `brew install` were not run'
+            echo
+            printf 'Workflow run: %s\n' "$RUN_URL"
+          } > "$BODY_FILE"
+          gh pr create --repo kevin-lee/homebrew-tap --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE" --assignee kevin-lee --label pr
