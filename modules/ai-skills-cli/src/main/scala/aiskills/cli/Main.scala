@@ -332,9 +332,11 @@ object Main {
           |are checked. A skill whose source folder has not changed is reported
           |as up to date and left untouched. Locally edited skills are not
           |overwritten. With terminal input, update asks for each locally
-          |edited skill: keep, overwrite, keep all remaining or overwrite all
-          |remaining. Use --overwrite-local to overwrite the locally edited
-          |skills without a prompt, and --force to update all skills regardless.
+          |edited skill whose source changed: keep, overwrite, keep all
+          |remaining or overwrite all remaining. It does not ask when the
+          |source is unchanged. Use --overwrite-local to overwrite all locally
+          |edited skills without a prompt, also when their source is unchanged,
+          |and --force to update all skills regardless.
           |Skills without source metadata are skipped (re-install
           |them once to enable updates).
           |Recorded branches are followed. If a branch is confirmed missing,

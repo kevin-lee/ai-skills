@@ -66,7 +66,10 @@ object UpdateSpec extends Properties {
     example("a commit to another path keeps a skill up to date", testCommitToOtherPath),
     example("local edits with an unchanged source are kept", testLocalEditUnchangedSource),
     example("local edits with a changed source are kept until forced", testLocalEditChangedSource),
-    example("resolveLocalChange keeps without a terminal and follows the answers", testResolveLocalChange),
+    example(
+      "resolveLocalChange never asks for an unchanged source, keeps without a terminal and follows the answers",
+      testResolveLocalChange,
+    ),
     example("sourceStateText and localChangesDetail describe the source state", testLocalChangesTexts),
     example("updatedDetail says when local changes were overwritten", testUpdatedDetail),
     example(
@@ -75,10 +78,21 @@ object UpdateSpec extends Properties {
     ),
     example("OverwriteLocal replaces an edited skill with a changed source", testOverwriteLocalChangedSource),
     example("OverwriteLocal replaces an edited skill from a local source", testOverwriteLocalLocalSource),
-    example("the prompt asks only for edited skills and follows each answer", testPromptPerSkill),
-    example("Overwrite all remaining asks once and replaces every edited skill", testPromptOverwriteAll),
+    example(
+      "the prompt asks only for edited skills with a changed source and follows each answer",
+      testPromptPerSkill,
+    ),
+    example(
+      "Overwrite all remaining asks once and leaves an edited skill with an unchanged source",
+      testPromptOverwriteAll,
+    ),
     example("Keep all remaining asks once and keeps every edited skill", testPromptKeepAll),
     example("OverwriteLocal and Force never ask", testFlagsNeverAsk),
+    example("the prompt asks for an edited skill whose source version is unknown", testPromptUnknownSource),
+    example(
+      "the prompt skips an edited local-source skill whose source is unchanged and shows the instruction",
+      testPromptSkipsUnchangedLocalSource,
+    ),
     example("the result lines and the summary hint name --overwrite-local", testResultLines),
     example("a local source is versioned like a Git source", testLocalSourceVersioning),
     example("updating a repo-root skill leaves out the clone's .git", testRepoRootGitLeftOut),
@@ -565,32 +579,52 @@ object UpdateSpec extends Properties {
   private def testResolveLocalChange: Result = {
     val neverAsk: () => LocalChangeChoice                          = () => sys.error("must not ask")
     def answer(choice: LocalChangeChoice): () => LocalChangeChoice = () => choice
+    val changed                                                    = SourceState.Changed
+    val allBulks = List(LocalChangeBulk.Undecided, LocalChangeBulk.KeepAll, LocalChangeBulk.OverwriteAll)
     Result.all(
       List(
-        Update.resolveLocalChange(LocalChangeBulk.Undecided, Interactivity.NotAllowed, neverAsk) ====
+        Update.resolveLocalChange(changed, LocalChangeBulk.Undecided, Interactivity.NotAllowed, neverAsk) ====
           (LocalChangeAction.Keep, LocalChangeBulk.Undecided),
-        Update.resolveLocalChange(LocalChangeBulk.KeepAll, Interactivity.Allowed, neverAsk) ====
+        Update.resolveLocalChange(changed, LocalChangeBulk.KeepAll, Interactivity.Allowed, neverAsk) ====
           (LocalChangeAction.Keep, LocalChangeBulk.KeepAll),
-        Update.resolveLocalChange(LocalChangeBulk.OverwriteAll, Interactivity.Allowed, neverAsk) ====
+        Update.resolveLocalChange(changed, LocalChangeBulk.OverwriteAll, Interactivity.Allowed, neverAsk) ====
           (LocalChangeAction.Overwrite, LocalChangeBulk.OverwriteAll),
-        Update.resolveLocalChange(LocalChangeBulk.Undecided, Interactivity.Allowed, answer(LocalChangeChoice.Keep)) ====
-          (LocalChangeAction.Keep, LocalChangeBulk.Undecided),
         Update.resolveLocalChange(
+          changed,
+          LocalChangeBulk.Undecided,
+          Interactivity.Allowed,
+          answer(LocalChangeChoice.Keep)
+        ) ==== (LocalChangeAction.Keep, LocalChangeBulk.Undecided),
+        Update.resolveLocalChange(
+          changed,
           LocalChangeBulk.Undecided,
           Interactivity.Allowed,
           answer(LocalChangeChoice.Overwrite)
         ) ==== (LocalChangeAction.Overwrite, LocalChangeBulk.Undecided),
         Update.resolveLocalChange(
+          changed,
           LocalChangeBulk.Undecided,
           Interactivity.Allowed,
           answer(LocalChangeChoice.KeepAll)
         ) ==== (LocalChangeAction.Keep, LocalChangeBulk.KeepAll),
         Update.resolveLocalChange(
+          changed,
           LocalChangeBulk.Undecided,
           Interactivity.Allowed,
           answer(LocalChangeChoice.OverwriteAll)
         ) ==== (LocalChangeAction.Overwrite, LocalChangeBulk.OverwriteAll),
-      )
+        Update.resolveLocalChange(
+          SourceState.Unknown,
+          LocalChangeBulk.Undecided,
+          Interactivity.Allowed,
+          answer(LocalChangeChoice.Overwrite)
+        ) ==== (LocalChangeAction.Overwrite, LocalChangeBulk.Undecided),
+      ) ++ allBulks.flatMap { bulk =>
+        List(Interactivity.Allowed, Interactivity.NotAllowed).map { interactivity =>
+          (Update.resolveLocalChange(SourceState.Unchanged, bulk, interactivity, neverAsk) ====
+            (LocalChangeAction.Keep, bulk)).log(s"Unchanged, $bulk, $interactivity")
+        }
+      }
     )
   }
 
@@ -600,7 +634,7 @@ object UpdateSpec extends Properties {
         Update.sourceStateText(SourceState.Unchanged) ==== "source unchanged",
         Update.sourceStateText(SourceState.Changed) ==== "source updated",
         Update.sourceStateText(SourceState.Unknown) ==== "source version unknown",
-        Update.localChangesDetail(SourceState.Unchanged) ==== "source unchanged",
+        Update.localChangesDetail(SourceState.Unchanged) ==== "source unchanged - use --overwrite-local to overwrite",
         Update.localChangesDetail(SourceState.Changed) ==== "source updated - use --overwrite-local to overwrite",
         Update.localChangesDetail(
           SourceState.Unknown
@@ -897,12 +931,28 @@ object UpdateSpec extends Properties {
     }
 
   /** Install `skills/present` under the name `<dir>-<suffix>` and update it once to record versions. */
-  private def installPresentAs(dir: os.Path, fixture: GitFixture, suffix: String): os.Path = {
+  private def installPresentAs(dir: os.Path, fixture: GitFixture, suffix: String): os.Path =
+    installAs(dir, fixture, suffix, "skills/present")
+
+  /** Install the skill at `subpath` under the name `<dir>-<suffix>` and update it once to record versions. */
+  private def installAs(dir: os.Path, fixture: GitFixture, suffix: String, subpath: String): os.Path = {
     val installed = fixture.skillsDir / s"${dir.last}-$suffix"
     writeSkill(installed, "old present")
-    SkillMetadata.writeSkillMetadata(installed, fileRemoteMetadata(fixture.repo, "skills/present"))
+    SkillMetadata.writeSkillMetadata(installed, fileRemoteMetadata(fixture.repo, subpath))
     runUpdate(fixture.project, List(installed.last), UpdateMode.Normal, Set(SkillLocation.Project))
     installed
+  }
+
+  /** Add `skills/stable`, which the tests never change, to the remote. */
+  private def addStableSkill(fixture: GitFixture): Unit = {
+    writeSkill(fixture.repo / "skills" / "stable", "stable content")
+    commitAll(fixture.repo, "Add the stable skill")
+  }
+
+  /** Change `skills/present` in the remote. */
+  private def changePresentSource(fixture: GitFixture): Unit = {
+    os.write.append(fixture.repo / "skills" / "present" / "SKILL.md", "upstream change\n")
+    commitAll(fixture.repo, "Change the present skill")
   }
 
   private val neverAsk: (Skill, SourceState) => LocalChangeChoice =
@@ -990,6 +1040,7 @@ object UpdateSpec extends Properties {
     val content     = os.read(installed / "SKILL.md")
 
     os.write.append(installed / "SKILL.md", "second local edit\n")
+    os.write.append(source / "SKILL.md", "source edit\n")
     val asked         = scala.collection.mutable.ListBuffer.empty[SourceState]
     runUpdateWith(
       project,
@@ -1010,8 +1061,9 @@ object UpdateSpec extends Properties {
         Result.assert(content.contains("local content")).log(s"content: $content"),
         SkillMetadata.readSkillMetadata(installed).flatMap(_.installedHash) ====
           SkillHash.directoryHash(installed).toOption,
-        asked.toList ==== List(SourceState.Unchanged),
+        asked.toList ==== List(SourceState.Changed),
         Result.assert(!promptContent.contains("second local edit")).log(s"prompt: $promptContent"),
+        Result.assert(promptContent.contains("source edit")).log(s"prompt: $promptContent"),
       )
     )
   }
@@ -1034,7 +1086,7 @@ object UpdateSpec extends Properties {
     )
     Result.all(
       List(
-        Result.assert(normalOut.contains("(source unchanged)")).log(normalOut),
+        Result.assert(normalOut.contains("(source unchanged - use --overwrite-local to overwrite)")).log(normalOut),
         Result.assert(normalOut.contains("aiskills update --overwrite-local")).log(normalOut),
         Result.assert(overwriteOut.contains("(local changes overwritten)")).log(overwriteOut),
         Result.assert(overwriteOut.contains("1 updated")).log(overwriteOut),
@@ -1044,31 +1096,46 @@ object UpdateSpec extends Properties {
 
   private def testPromptPerSkill: Result = withTemp { dir =>
     val fixture      = gitFixture(dir)
+    addStableSkill(fixture)
     val overwrite    = installPresentAs(dir, fixture, "overwrite")
     val keep         = installPresentAs(dir, fixture, "keep")
-    val clean        = installPresentAs(dir, fixture, "clean")
+    val stable       = installAs(dir, fixture, "stable", "skills/stable")
+    val clean        = installAs(dir, fixture, "clean", "skills/stable")
     os.write.append(overwrite / "SKILL.md", "local edit\n")
     os.write.append(keep / "SKILL.md", "local edit\n")
+    os.write.append(stable / "SKILL.md", "local edit\n")
+    changePresentSource(fixture)
     val keepMeta     = SkillMetadata.readSkillMetadata(keep)
+    val stableMeta   = SkillMetadata.readSkillMetadata(stable)
     val cleanRawMeta = os.read(clean / SkillMetadata.SkillMetadataFile)
     val asked        = scala.collection.mutable.ListBuffer.empty[(String, SourceState)]
 
-    runUpdateWith(
-      fixture.project,
-      List(overwrite.last, keep.last, clean.last),
-      UpdateMode.Normal,
-      Interactivity.Allowed,
-      (skill, source) => {
-        asked += skill.qualifiedName -> source
-        if skill.qualifiedName === overwrite.last then LocalChangeChoice.Overwrite else LocalChangeChoice.Keep
-      },
+    val out = captureOut(
+      runUpdateWith(
+        fixture.project,
+        List(overwrite.last, keep.last, stable.last, clean.last),
+        UpdateMode.Normal,
+        Interactivity.Allowed,
+        (skill, source) => {
+          asked += skill.qualifiedName -> source
+          if skill.qualifiedName === overwrite.last then LocalChangeChoice.Overwrite else LocalChangeChoice.Keep
+        },
+      )
     )
 
     Result.all(
       List(
         asked.toList.sortBy(_._1) ====
-          List(keep.last -> SourceState.Unchanged, overwrite.last -> SourceState.Unchanged).sortBy(_._1),
+          List(keep.last -> SourceState.Changed, overwrite.last -> SourceState.Changed).sortBy(_._1),
         Result.assert(!os.read(overwrite / "SKILL.md").contains("local edit")),
+        Result.assert(os.read(overwrite / "SKILL.md").contains("upstream change")),
+        Result.assert(os.read(stable / "SKILL.md").contains("local edit")),
+        SkillMetadata.readSkillMetadata(stable) ==== stableMeta,
+        Result
+          .assert(out.contains(s"${stable.last} (project, Claude): .claude/skills"))
+          .log(out),
+        Result.assert(out.contains("(source unchanged - use --overwrite-local to overwrite)")).log(out),
+        Result.assert(out.contains("aiskills update --overwrite-local")).log(out),
         SkillMetadata.readSkillMetadata(overwrite).flatMap(_.installedHash) ====
           SkillHash.directoryHash(overwrite).toOption,
         Result.assert(os.read(keep / "SKILL.md").contains("local edit")),
@@ -1080,28 +1147,33 @@ object UpdateSpec extends Properties {
 
   private def testPromptOverwriteAll: Result = withTemp { dir =>
     val fixture = gitFixture(dir)
+    addStableSkill(fixture)
     val first   = installPresentAs(dir, fixture, "first")
+    val stable  = installAs(dir, fixture, "stable", "skills/stable")
     val second  = installPresentAs(dir, fixture, "second")
     os.write.append(first / "SKILL.md", "local edit\n")
+    os.write.append(stable / "SKILL.md", "local edit\n")
     os.write.append(second / "SKILL.md", "local edit\n")
-    var asks    = 0
+    changePresentSource(fixture)
+    val asks    = scala.collection.mutable.ListBuffer.empty[LocalChangeChoice]
 
     runUpdateWith(
       fixture.project,
-      List(first.last, second.last),
+      List(first.last, stable.last, second.last),
       UpdateMode.Normal,
       Interactivity.Allowed,
       (_, _) => {
-        asks += 1
+        asks += LocalChangeChoice.OverwriteAll
         LocalChangeChoice.OverwriteAll
       },
     )
 
     Result.all(
       List(
-        asks ==== 1,
+        asks.size ==== 1,
         Result.assert(!os.read(first / "SKILL.md").contains("local edit")),
         Result.assert(!os.read(second / "SKILL.md").contains("local edit")),
+        Result.assert(os.read(stable / "SKILL.md").contains("local edit")),
       )
     )
   }
@@ -1112,7 +1184,8 @@ object UpdateSpec extends Properties {
     val second  = installPresentAs(dir, fixture, "second")
     os.write.append(first / "SKILL.md", "local edit\n")
     os.write.append(second / "SKILL.md", "local edit\n")
-    var asks    = 0
+    changePresentSource(fixture)
+    val asks    = scala.collection.mutable.ListBuffer.empty[LocalChangeChoice]
 
     runUpdateWith(
       fixture.project,
@@ -1120,16 +1193,89 @@ object UpdateSpec extends Properties {
       UpdateMode.Normal,
       Interactivity.Allowed,
       (_, _) => {
-        asks += 1
+        asks += LocalChangeChoice.KeepAll
         LocalChangeChoice.KeepAll
       },
     )
 
     Result.all(
       List(
-        asks ==== 1,
+        asks.size ==== 1,
         Result.assert(os.read(first / "SKILL.md").contains("local edit")),
         Result.assert(os.read(second / "SKILL.md").contains("local edit")),
+      )
+    )
+  }
+
+  private def testPromptUnknownSource: Result = withTemp { dir =>
+    val fixture = gitFixture(dir)
+    val edited  = installPresentAs(dir, fixture, "edited")
+    // Without a recorded source version, the source state is Unknown. The installed version stays recorded.
+    SkillMetadata
+      .readSkillMetadata(edited)
+      .foreach(meta => SkillMetadata.writeSkillMetadata(edited, meta.withSourceHash(none[ContentHash])))
+    os.write.append(edited / "SKILL.md", "local edit\n")
+    val asked   = scala.collection.mutable.ListBuffer.empty[(String, SourceState)]
+
+    runUpdateWith(
+      fixture.project,
+      List(edited.last),
+      UpdateMode.Normal,
+      Interactivity.Allowed,
+      (skill, source) => {
+        asked += skill.qualifiedName -> source
+        LocalChangeChoice.Overwrite
+      },
+    )
+    val content = os.read(edited / "SKILL.md")
+
+    Result.all(
+      List(
+        asked.toList ==== List(edited.last -> SourceState.Unknown),
+        Result.assert(!content.contains("local edit")).log(s"content: $content"),
+        Result.assert(SkillMetadata.readSkillMetadata(edited).flatMap(_.sourceHash).isDefined),
+      )
+    )
+  }
+
+  private def testPromptSkipsUnchangedLocalSource: Result = withTemp { dir =>
+    val source    = dir / "local-source"
+    writeSkill(source, "local content")
+    val project   = dir / "project"
+    val installed = project / ".claude" / "skills" / s"${dir.last}-local"
+    writeSkill(installed, "old local")
+    SkillMetadata.writeSkillMetadata(
+      installed,
+      SkillSourceMetadata(
+        source = source.toString,
+        sourceType = SkillSourceType.Local,
+        repoUrl = none[RepoUrl],
+        branch = none[GitBranch],
+        authMethod = none[GitAuthMethod],
+        subpath = none[String],
+        localPath = source.toString.some,
+        commit = none[GitCommitHash],
+        sourceHash = none[ContentHash],
+        installedHash = none[ContentHash],
+        installedAt = "2026-09-05T12:53:00.000Z",
+        checkedAt = none[String],
+      )
+    )
+    runUpdate(project, List(installed.last), UpdateMode.Normal, Set(SkillLocation.Project))
+    os.write.append(installed / "SKILL.md", "local edit\n")
+    val meta      = SkillMetadata.readSkillMetadata(installed)
+
+    val out = captureOut(
+      runUpdateWith(project, List(installed.last), UpdateMode.Normal, Interactivity.Allowed, neverAsk)
+    )
+
+    Result.all(
+      List(
+        Result.assert(meta.flatMap(_.sourceHash).isDefined).log(s"meta: $meta"),
+        Result.assert(os.read(installed / "SKILL.md").contains("local edit")),
+        SkillMetadata.readSkillMetadata(installed) ==== meta,
+        Result.assert(out.contains("(source unchanged - use --overwrite-local to overwrite)")).log(out),
+        Result.assert(out.contains("aiskills update --overwrite-local")).log(out),
       )
     )
   }

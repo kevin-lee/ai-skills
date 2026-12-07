@@ -53,20 +53,26 @@ object Update {
     case Undecided, KeepAll, OverwriteAll
   }
 
-  /** Decide what to do with a skill with local edits in `UpdateMode.Normal`. A bulk answer applies without a prompt.
-    * Without terminal input the skill is kept. Otherwise `ask` gives the answer.
+  /** Decide what to do with a skill with local edits in `UpdateMode.Normal`. A skill whose source is unchanged is
+    * kept without a prompt, and the bulk answer does not apply to it: only `--overwrite-local` replaces it.
+    * For the other skills, a bulk answer applies without a prompt. Without terminal input the skill is kept.
+    * Otherwise `ask` gives the answer.
     */
   private[commands] def resolveLocalChange(
+    source: SourceState,
     bulk: LocalChangeBulk,
     interactivity: Interactivity,
     ask: () => LocalChangeChoice,
   ): (LocalChangeAction, LocalChangeBulk) =
-    (bulk, interactivity) match {
-      case (LocalChangeBulk.KeepAll, _) => (LocalChangeAction.Keep, LocalChangeBulk.KeepAll)
-      case (LocalChangeBulk.OverwriteAll, _) => (LocalChangeAction.Overwrite, LocalChangeBulk.OverwriteAll)
-      case (LocalChangeBulk.Undecided, Interactivity.NotAllowed) =>
+    (source, bulk, interactivity) match {
+      case (SourceState.Unchanged, _, _) => (LocalChangeAction.Keep, bulk)
+      case (SourceState.Changed | SourceState.Unknown, LocalChangeBulk.KeepAll, _) =>
+        (LocalChangeAction.Keep, LocalChangeBulk.KeepAll)
+      case (SourceState.Changed | SourceState.Unknown, LocalChangeBulk.OverwriteAll, _) =>
+        (LocalChangeAction.Overwrite, LocalChangeBulk.OverwriteAll)
+      case (SourceState.Changed | SourceState.Unknown, LocalChangeBulk.Undecided, Interactivity.NotAllowed) =>
         (LocalChangeAction.Keep, LocalChangeBulk.Undecided)
-      case (LocalChangeBulk.Undecided, Interactivity.Allowed) =>
+      case (SourceState.Changed | SourceState.Unknown, LocalChangeBulk.Undecided, Interactivity.Allowed) =>
         ask() match {
           case LocalChangeChoice.Keep => (LocalChangeAction.Keep, LocalChangeBulk.Undecided)
           case LocalChangeChoice.Overwrite => (LocalChangeAction.Overwrite, LocalChangeBulk.Undecided)
@@ -101,8 +107,9 @@ object Update {
   private def askLocalChange(skill: Skill, source: SourceState): LocalChangeChoice = {
     val keep         = "Keep                     - keep the local changes"
     val overwrite    = "Overwrite                - replace with the source"
-    val keepAll      = "Keep all remaining       - keep the local changes of all remaining skills"
-    val overwriteAll = "Overwrite all remaining  - overwrite the local changes of all remaining skills"
+    val keepAll      = "Keep all remaining       - keep the local changes of all remaining skills with a new source"
+    val overwriteAll =
+      "Overwrite all remaining  - overwrite the local changes of all remaining skills with a new source"
     aiskills.cli.SigintHandler.install()
     Prompts.sync.use { prompts =>
       prompts.singleChoice(
@@ -201,11 +208,8 @@ object Update {
     }
 
   /** Describe why a skill with local changes was kept. */
-  private[commands] def localChangesDetail(source: SourceState): String = source match {
-    case SourceState.Unchanged => sourceStateText(source)
-    case SourceState.Changed | SourceState.Unknown =>
-      s"${sourceStateText(source)} - use --overwrite-local to overwrite"
-  }
+  private[commands] def localChangesDetail(source: SourceState): String =
+    s"${sourceStateText(source)} - use --overwrite-local to overwrite"
 
   /** The status label of a result line, padded so every label has the same width. */
   private[commands] def statusLabel(status: ResultStatus): String = {
@@ -474,15 +478,16 @@ object Update {
     interactivity: Interactivity,
     askLocalChange: (Skill, SourceState) => LocalChangeChoice,
   ): Unit = {
-    // The answer "Keep all remaining" or "Overwrite all remaining" applies to the skills that come after it.
-    var localChangeBulk = LocalChangeBulk.Undecided
+    // The answer "Keep all remaining" or "Overwrite all remaining" applies to the skills that come after it and
+    // whose source changed or has an unknown version.
+    val localChangeBulk = new java.util.concurrent.atomic.AtomicReference[LocalChangeBulk](LocalChangeBulk.Undecided)
 
     /** Turn `KeepLocalChanges` into `Replace` when the user chooses to overwrite. Other decisions stay. */
     def confirmLocalChanges(skill: Skill, decision: UpdateDecision): UpdateDecision = decision match {
       case UpdateDecision.KeepLocalChanges(source) =>
         val (action, nextBulk) =
-          resolveLocalChange(localChangeBulk, interactivity, () => askLocalChange(skill, source))
-        localChangeBulk = nextBulk
+          resolveLocalChange(source, localChangeBulk.get(), interactivity, () => askLocalChange(skill, source))
+        localChangeBulk.set(nextBulk)
         action match {
           case LocalChangeAction.Overwrite => UpdateDecision.Replace
           case LocalChangeAction.Keep => decision
