@@ -33,6 +33,12 @@ object CleanupSpec extends Properties {
     example("scopeInteractivity: AssumeYes never allows the scope prompt", testScopeInteractivity),
     example("run with AssumeYes and no scope flag checks both scopes", testAssumeYesBothScopes),
     example("run updates AGENTS.md after it removes a Universal skill", testAgentsMdUpdated),
+    example("checkSources: a missing branch is not checked with the BranchMissing reason", testBranchMissingReason),
+    example("checkSources: a repository that cannot be cloned is not checked with CloneFailed", testCloneFailedReason),
+    example(
+      "checkRepoSource: with several moved candidates, the first path in sorted order wins",
+      testMovedFirstSorted
+    ),
   )
 
   // ---------------------------------------------------------------------------
@@ -516,7 +522,7 @@ object CleanupSpec extends Properties {
       createFolders = true,
     )
 
-    val result = runIn(
+    val result   = runIn(
       f,
       Skills.skillsInDir(universal, Agent.Universal, SkillLocation.Project),
       Confirmation.AssumeYes,
@@ -535,5 +541,36 @@ object CleanupSpec extends Properties {
         Result.assert(!agentsMd.contains("<name>gone</name>")).log(agentsMd),
       )
     )
+  }
+
+  private def checkOne(f: Fixture, name: String, meta: SkillSourceMetadata): List[SourceCheck] = {
+    val path = install(f.skillsDir / name, meta.some)
+    Cleanup
+      .checkSources(
+        List((Skill(name, "test", SkillLocation.Project, Agent.Claude, path), meta)),
+        Interactivity.NotAllowed,
+        GitClone.cloneRepoWithUi,
+      )
+      .map(_.check)
+  }
+
+  private def testBranchMissingReason: Result = withTemp { dir =>
+    val f = fixture(dir)
+    checkOne(f, "no-branch", gitMeta(f.repoUrl, "skills/gone".some, GitBranch("nope").some)) ====
+      List(SourceCheck.NotChecked(NotCheckedReason.BranchMissing(GitBranch("nope"))))
+  }
+
+  private def testCloneFailedReason: Result = withTemp { dir =>
+    val f = fixture(dir)
+    checkOne(f, "clone-fails", gitMeta(s"file://${dir / "no-repo"}", "skills/x".some, none)) ====
+      List(SourceCheck.NotChecked(NotCheckedReason.CloneFailed))
+  }
+
+  private def testMovedFirstSorted: Result = withTemp { dir =>
+    val f = fixture(dir)
+    writeSkill(f.repo / "zz" / "moved", "zz")
+    writeSkill(f.repo / "aa" / "moved", "aa")
+    commitAll(f.repo, "More candidates")
+    Cleanup.checkRepoSource(f.repo, "skills/moved".some) ==== SourceCheck.Moved("aa/moved")
   }
 }

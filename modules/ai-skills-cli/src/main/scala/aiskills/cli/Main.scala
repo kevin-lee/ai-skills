@@ -17,6 +17,25 @@ import aiskills.info.AiSkillsInfo
 
 object Main {
 
+  /** The options of `cleanup`, parsed without running the command. An empty `locations` means no scope flag.
+    * It must be defined before `command`, which uses it while `Main` starts.
+    */
+  val cleanupOpts: Opts[Cleanup.CleanupOptions] = {
+    val project = Opts.flag("project", "Clean up project skills only", short = "p").orFalse
+    val global  = Opts.flag("global", "Clean up global skills only", short = "g").orFalse
+    val yes     = Opts.flag("yes", "Remove all orphaned skills without a prompt", short = "y").orFalse
+
+    (project, global, yes).mapN { (p, g, y) =>
+      Cleanup.CleanupOptions(
+        confirmation = if y then Cleanup.Confirmation.AssumeYes else Cleanup.Confirmation.Ask,
+        locations = Set.concat(
+          if p then Set(SkillLocation.Project) else Set.empty,
+          if g then Set(SkillLocation.Global) else Set.empty,
+        ),
+      )
+    }
+  }
+
   val command: Command[Unit] = buildCommand(
     name = "aiskills",
     header = """Universal skills loader for AI coding agents
@@ -557,17 +576,7 @@ object Main {
           |  aiskills cleanup --project --yes        # Remove orphaned project skills, no prompt
           |""".stripMargin,
       ) {
-        val project = Opts.flag("project", "Clean up project skills only", short = "p").orFalse
-        val global  = Opts.flag("global", "Clean up global skills only", short = "g").orFalse
-        val yes     = Opts.flag("yes", "Remove all orphaned skills without a prompt", short = "y").orFalse
-
-        (project, global, yes).mapN { (p, g, y) =>
-          val locations: Set[SkillLocation] = Set.concat(
-            if p then Set(SkillLocation.Project) else Set.empty,
-            if g then Set(SkillLocation.Global) else Set.empty,
-          )
-          Cleanup.cleanupSkills(if y then Cleanup.Confirmation.AssumeYes else Cleanup.Confirmation.Ask, locations)
-        }
+        cleanupOpts.map(options => Cleanup.cleanupSkills(options.confirmation, options.locations))
       }
 
       val searchCommand = Opts.subcommand(
