@@ -164,12 +164,14 @@ object Update {
         case None => ScopeDecision.Ask
       }
 
-  /** Turn a scope decision into locations. Prints the one-scope message for Resolved, and prompts for Ask. */
-  private[commands] def resolveScope(decision: ScopeDecision): Either[Int, List[SkillLocation]] =
+  /** Turn a scope decision into locations. Prints the one-scope message with `verb` (for example "Updating") for
+    * Resolved, and prompts for Ask.
+    */
+  private[commands] def resolveScope(decision: ScopeDecision, verb: String): Either[Int, List[SkillLocation]] =
     decision match {
       case ScopeDecision.Use(locations) => locations.asRight
       case ScopeDecision.Resolved(location) =>
-        InteractiveHelper.reportLocationResolutionThen("Updating", location.some)(_ => List(location).asRight)
+        InteractiveHelper.reportLocationResolutionThen(verb, location.some)(_ => List(location).asRight)
       case ScopeDecision.Ask => InteractiveHelper.promptForScope()
     }
 
@@ -337,7 +339,7 @@ object Update {
           then println("No matching skills to update.".yellow)
           else {
             val interactivity = if (GitClone.isStdinTty) Interactivity.Allowed else Interactivity.NotAllowed
-            resolveScope(decideScope(targets, flagLocations, interactivity)) match {
+            resolveScope(decideScope(targets, flagLocations, interactivity), "Updating") match {
               case Left(code) => sys.exit(code)
               case Right(locations) =>
                 updateTargets(targets.filter(s => locations.contains(s.location)), mode, interactivity)

@@ -209,6 +209,30 @@ Skills installed by an older version of `aiskills` have no recorded version. The
 
 See https://ai-skills.kevinly.dev/docs/commands/update for the full details.
 
+## Cleaning up skills
+
+`aiskills cleanup` removes installed skills that their source no longer has. It checks only skills that `aiskills` installed, that is skills with `.aiskills.json`. It clones each repository and branch once, as `update` does, and prints one result line for each skill that is not in its source.
+
+```
+🟥 Orphaned:    old-skill (global, Claude): ~/.claude/skills (SKILL.md not found in source at skills/old-skill)
+🟨 Moved:       review (global, Claude): ~/.claude/skills (now at plugins/dev/skills/review - re-install to track it)
+⬜ Not checked: foo (global, Claude): ~/.claude/skills (git clone failed)
+```
+
+- **Orphaned**: the source no longer has the skill's `SKILL.md`. For a local source, the folder exists but has no `SKILL.md`. Only orphaned skills are removed.
+- **Moved**: the recorded path has no `SKILL.md`, but a skill folder with the same name is at another path in the repository. The skill is kept. Re-install it to track the new path.
+- **Not checked**: the clone failed, the recorded branch is missing, or the local source folder does not exist (for example, a drive that is not mounted). The skill is kept.
+
+In a terminal, `cleanup` shows the orphaned skills with all of them selected. Unselect the skills to keep, then confirm. Use `--yes` (`-y`) to remove all orphaned skills without a prompt:
+
+```bash
+aiskills cleanup                 # Select and confirm
+aiskills cleanup --yes           # Remove all orphaned skills
+aiskills cleanup --project --yes # Remove orphaned project skills
+```
+
+Without terminal input and without `--yes`, `cleanup` only lists the orphaned skills. `--project` and `--global` choose the scope as they do for `update`. With `--yes` and without these flags, both scopes are checked.
+
 ## Skill groups
 
 Many skill repositories put their skills into groups with a plugin manifest. For example, `anthropics/skills` has the groups `document-skills` and `example-skills`. `aiskills install` keeps the group of each skill, and you can name a skill as `group:skill`.

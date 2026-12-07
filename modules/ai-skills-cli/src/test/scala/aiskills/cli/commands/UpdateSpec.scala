@@ -684,9 +684,9 @@ object UpdateSpec extends Properties {
   private def testResolveScope: Result =
     Result.all(
       List(
-        Update.resolveScope(ScopeDecision.Use(List(SkillLocation.Global, SkillLocation.Project))) ====
+        Update.resolveScope(ScopeDecision.Use(List(SkillLocation.Global, SkillLocation.Project)), "Updating") ====
           List(SkillLocation.Global, SkillLocation.Project).asRight[Int],
-        Update.resolveScope(ScopeDecision.Resolved(SkillLocation.Project)) ====
+        Update.resolveScope(ScopeDecision.Resolved(SkillLocation.Project), "Updating") ====
           List(SkillLocation.Project).asRight[Int],
       )
     )
