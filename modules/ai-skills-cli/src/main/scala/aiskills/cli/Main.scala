@@ -35,6 +35,7 @@ object Main {
                |  aiskills sync --from claude --to cursor          # Copy skills between agents
                |  aiskills remove                                  # Interactive removal
                |  aiskills remove commit --agent claude --project  # Remove from specific location
+               |  aiskills cleanup                                 # Remove skills that their source no longer has
                |""".stripMargin,
     version = AiSkillsInfo.version,
     main = {
@@ -524,6 +525,51 @@ object Main {
         }
       }
 
+      val cleanupCommand = Opts.subcommand(
+        "cleanup",
+        """Remove installed skills that their source no longer has
+          |
+          |Checks the source (Git repo or local path) of each skill that aiskills
+          |installed. A skill is orphaned when its source no longer has its
+          |SKILL.md. Only orphaned skills are removed. Skills that aiskills did not
+          |install (no .aiskills.json) are not touched.
+          |
+          |These skills are kept and reported:
+          |  - Moved: a skill folder with the same name is at another path in the
+          |    repo. Re-install the skill to track the new path.
+          |  - Not checked: the clone failed, the recorded branch is missing, or
+          |    the local source folder does not exist.
+          |
+          |Without --yes, a terminal prompt lets you select the orphaned skills to
+          |remove and confirm. Without terminal input and without --yes, the
+          |orphaned skills are only listed.
+          |
+          |When skills exist in both global and project scope, a terminal prompt
+          |asks the scope (global, project or both). Use --project and/or --global
+          |to choose the scope without a prompt. With --yes or without terminal
+          |input, and without these flags, both scopes are checked.
+          |
+          |Examples:
+          |  aiskills cleanup                        # Select and confirm interactively
+          |  aiskills cleanup --project              # Project skills only
+          |  aiskills cleanup --global               # Global skills only
+          |  aiskills cleanup --yes                  # Remove all orphaned skills, no prompt
+          |  aiskills cleanup --project --yes        # Remove orphaned project skills, no prompt
+          |""".stripMargin,
+      ) {
+        val project = Opts.flag("project", "Clean up project skills only", short = "p").orFalse
+        val global  = Opts.flag("global", "Clean up global skills only", short = "g").orFalse
+        val yes     = Opts.flag("yes", "Remove all orphaned skills without a prompt", short = "y").orFalse
+
+        (project, global, yes).mapN { (p, g, y) =>
+          val locations: Set[SkillLocation] = Set.concat(
+            if p then Set(SkillLocation.Project) else Set.empty,
+            if g then Set(SkillLocation.Global) else Set.empty,
+          )
+          Cleanup.cleanupSkills(if y then Cleanup.Confirmation.AssumeYes else Cleanup.Confirmation.Ask, locations)
+        }
+      }
+
       val searchCommand = Opts.subcommand(
         "search",
         """Search for skills from marketplaces or local installations
@@ -592,6 +638,7 @@ object Main {
         .orElse(updateCommand)
         .orElse(syncCommand)
         .orElse(removeCommand)
+        .orElse(cleanupCommand)
         .orElse(searchCommand)
     }
   )

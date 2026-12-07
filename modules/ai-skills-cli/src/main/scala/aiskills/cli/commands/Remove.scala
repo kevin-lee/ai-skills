@@ -146,7 +146,7 @@ object Remove {
     }
   }
 
-  private def confirmRemoval(skills: List[Skill]): Either[Int, Boolean] = {
+  private[commands] def confirmRemoval(skills: List[Skill]): Either[Int, Boolean] = {
     println(s"\nThe following skill(s) will be removed:")
     skills.foreach { skill =>
       val pathLabel     = Dirs.displaySkillsDir(skill.agent, skill.location)
