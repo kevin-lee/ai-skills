@@ -173,10 +173,28 @@ Accepting the switch records default-branch tracking for every skill checked aga
 
 - **Updated**: the source folder changed, so the skill was replaced.
 - **Up to date**: the source folder is unchanged, so the skill's files were left untouched. A commit that only changes other paths in the same repository does not count.
-- **Local changes**: the installed files were edited after installation, and they are kept. If the source also changed, use `--force` to overwrite them.
+- **Local changes**: the installed files were edited after installation, and they are kept.
 - **Skipped**: the skill could not be checked, for example because the clone failed or it has no source metadata.
 
-Use `--force` (`-f`) to update regardless:
+### Overwriting local changes
+
+With terminal input, `update` asks for each skill with local changes:
+
+- **Keep** (default): keep the local changes.
+- **Overwrite**: replace the skill with the source.
+- **Keep all remaining**: keep the local changes of this skill and of all remaining skills.
+- **Overwrite all remaining**: overwrite this skill and all remaining skills with local changes.
+
+Ctrl+C stops `update`. The skills that were updated before it stay updated, and the remaining skills are not changed. Without terminal input, the skills with local changes are kept.
+
+Use `--overwrite-local` to overwrite the skills with local changes without a prompt. It also overwrites a skill whose source is unchanged, so the skill goes back to the source version. The skills without local changes are handled as usual: an up-to-date skill stays untouched, and a skill whose source changed is updated.
+
+```bash
+aiskills update --overwrite-local           # Overwrite all skills with local changes
+aiskills update --overwrite-local commit    # Overwrite the local changes of one skill
+```
+
+Use `--force` (`-f`) to update all skills regardless, also the skills that are up to date. `--force` wins over `--overwrite-local`.
 
 ```bash
 aiskills update --force commit

@@ -31,9 +31,101 @@ object Update {
     case RollbackFailed(backupPath: os.Path, detail: String)
   }
 
+  /** `Normal` keeps local edits (or asks with terminal input). `OverwriteLocal` replaces only the skills with local
+    * edits and handles the other skills as `Normal` does. `Force` replaces every skill.
+    */
   enum UpdateMode derives Eq, Show {
-    case Normal, Force
+    case Normal, OverwriteLocal, Force
   }
+
+  /** The answer to the prompt for a skill with local edits. */
+  enum LocalChangeChoice derives Eq, Show {
+    case Keep, Overwrite, KeepAll, OverwriteAll
+  }
+
+  /** What `update` does with one skill with local edits. */
+  enum LocalChangeAction derives Eq, Show {
+    case Keep, Overwrite
+  }
+
+  /** The answer that applies to all remaining skills with local edits, after "Keep all" or "Overwrite all". */
+  enum LocalChangeBulk derives Eq, Show {
+    case Undecided, KeepAll, OverwriteAll
+  }
+
+  /** Decide what to do with a skill with local edits in `UpdateMode.Normal`. A bulk answer applies without a prompt.
+    * Without terminal input the skill is kept. Otherwise `ask` gives the answer.
+    */
+  private[commands] def resolveLocalChange(
+    bulk: LocalChangeBulk,
+    interactivity: Interactivity,
+    ask: () => LocalChangeChoice,
+  ): (LocalChangeAction, LocalChangeBulk) =
+    (bulk, interactivity) match {
+      case (LocalChangeBulk.KeepAll, _) => (LocalChangeAction.Keep, LocalChangeBulk.KeepAll)
+      case (LocalChangeBulk.OverwriteAll, _) => (LocalChangeAction.Overwrite, LocalChangeBulk.OverwriteAll)
+      case (LocalChangeBulk.Undecided, Interactivity.NotAllowed) =>
+        (LocalChangeAction.Keep, LocalChangeBulk.Undecided)
+      case (LocalChangeBulk.Undecided, Interactivity.Allowed) =>
+        ask() match {
+          case LocalChangeChoice.Keep => (LocalChangeAction.Keep, LocalChangeBulk.Undecided)
+          case LocalChangeChoice.Overwrite => (LocalChangeAction.Overwrite, LocalChangeBulk.Undecided)
+          case LocalChangeChoice.KeepAll => (LocalChangeAction.Keep, LocalChangeBulk.KeepAll)
+          case LocalChangeChoice.OverwriteAll => (LocalChangeAction.Overwrite, LocalChangeBulk.OverwriteAll)
+        }
+    }
+
+  /** Describe the source state of a skill with local edits. */
+  private[commands] def sourceStateText(source: SourceState): String = source match {
+    case SourceState.Unchanged => "source unchanged"
+    case SourceState.Changed => "source updated"
+    case SourceState.Unknown => "source version unknown"
+  }
+
+  /** Describe an updated skill: the version change, and whether its local edits were overwritten. */
+  private[commands] def updatedDetail(
+    recorded: Option[ContentHash],
+    latest: Option[ContentHash],
+    local: LocalState,
+  ): String =
+    (local, recorded, latest) match {
+      case (LocalState.Modified, Some(r), Some(l)) if r === l => "local changes overwritten"
+      case (LocalState.Modified, _, _) => s"${versionChange(recorded, latest)}, local changes overwritten"
+      case (LocalState.Clean | LocalState.Unknown, _, _) => versionChange(recorded, latest)
+    }
+
+  /** Ask what to do with a skill with local edits. In the native binary, Ctrl+C makes `SigintHandler` stop the
+    * process before the prompt returns. If the prompt itself reports the interrupt, this and all remaining skills with
+    * local edits are kept.
+    */
+  private def askLocalChange(skill: Skill, source: SourceState): LocalChangeChoice = {
+    val keep         = "Keep                     - keep the local changes"
+    val overwrite    = "Overwrite                - replace with the source"
+    val keepAll      = "Keep all remaining       - keep the local changes of all remaining skills"
+    val overwriteAll = "Overwrite all remaining  - overwrite the local changes of all remaining skills"
+    aiskills.cli.SigintHandler.install()
+    Prompts.sync.use { prompts =>
+      prompts.singleChoice(
+        s"${skillResultText(skill)} has local changes (${sourceStateText(source)}). Overwrite them?".yellow,
+        List(keep, overwrite, keepAll, overwriteAll),
+      ) match {
+        case Completion.Finished(selected) =>
+          if selected === overwrite then LocalChangeChoice.Overwrite
+          else if selected === keepAll then LocalChangeChoice.KeepAll
+          else if selected === overwriteAll then LocalChangeChoice.OverwriteAll
+          else LocalChangeChoice.Keep
+        case Completion.Fail(CompletionError.Interrupted) =>
+          println("Cancelled - keeping the local changes of all remaining skills".yellow)
+          LocalChangeChoice.KeepAll
+        case Completion.Fail(CompletionError.Error(_)) => LocalChangeChoice.Keep
+      }
+    }
+  }
+
+  /** The options of `update`. An empty `locations` means no scope flag. */
+  final case class UpdateOptions(skillNames: List[String], mode: UpdateMode, locations: Set[SkillLocation])
+      derives Eq,
+        Show
 
   enum ScopeDecision derives Eq, Show {
     case Use(locations: List[SkillLocation])
@@ -75,13 +167,24 @@ object Update {
       case (Some(_), None) | (None, Some(_)) | (None, None) => LocalState.Unknown
     }
 
-  /** Decide what `update` does with a skill. Local edits are only overwritten with `UpdateMode.Force`. */
+  /** Decide what `update` does with a skill. Local edits are overwritten with `UpdateMode.OverwriteLocal` and
+    * `UpdateMode.Force`. In `UpdateMode.Normal` they are kept, and a terminal prompt can still overwrite them.
+    */
   private[commands] def decideUpdate(mode: UpdateMode, source: SourceState, local: LocalState): UpdateDecision =
     (mode, source, local) match {
       case (UpdateMode.Force, _, _) => UpdateDecision.Replace
-      case (UpdateMode.Normal, SourceState.Unchanged, LocalState.Clean | LocalState.Unknown) =>
+      case (UpdateMode.OverwriteLocal, _, LocalState.Modified) => UpdateDecision.Replace
+      case (
+            UpdateMode.Normal | UpdateMode.OverwriteLocal,
+            SourceState.Unchanged,
+            LocalState.Clean | LocalState.Unknown
+          ) =>
         UpdateDecision.UpToDate
-      case (UpdateMode.Normal, SourceState.Changed | SourceState.Unknown, LocalState.Clean | LocalState.Unknown) =>
+      case (
+            UpdateMode.Normal | UpdateMode.OverwriteLocal,
+            SourceState.Changed | SourceState.Unknown,
+            LocalState.Clean | LocalState.Unknown
+          ) =>
         UpdateDecision.Replace
       case (UpdateMode.Normal, s, LocalState.Modified) => UpdateDecision.KeepLocalChanges(s)
     }
@@ -99,9 +202,9 @@ object Update {
 
   /** Describe why a skill with local changes was kept. */
   private[commands] def localChangesDetail(source: SourceState): String = source match {
-    case SourceState.Unchanged => "source unchanged"
-    case SourceState.Changed => "source updated - use --force to overwrite"
-    case SourceState.Unknown => "source version unknown - use --force to overwrite"
+    case SourceState.Unchanged => sourceStateText(source)
+    case SourceState.Changed | SourceState.Unknown =>
+      s"${sourceStateText(source)} - use --overwrite-local to overwrite"
   }
 
   /** The status label of a result line, padded so every label has the same width. */
@@ -319,6 +422,18 @@ object Update {
 
   /** Update installed skills from their recorded source metadata. An empty flagLocations means no scope flag was given. */
   def updateSkills(skillNames: List[String], mode: UpdateMode, flagLocations: Set[SkillLocation]): Unit = {
+    val interactivity = if (GitClone.isStdinTty) Interactivity.Allowed else Interactivity.NotAllowed
+    updateSkillsWith(skillNames, mode, flagLocations, interactivity, askLocalChange)
+  }
+
+  /** `updateSkills` with the terminal input and the local-change prompt given, so tests can replace them. */
+  private[commands] def updateSkillsWith(
+    skillNames: List[String],
+    mode: UpdateMode,
+    flagLocations: Set[SkillLocation],
+    interactivity: Interactivity,
+    askLocalChange: (Skill, SourceState) => LocalChangeChoice,
+  ): Unit = {
     val requested = SkillNames.normalizeSkillNames(skillNames)
     val skills    = Skills.findAllSkills()
 
@@ -338,18 +453,43 @@ object Update {
           if targets.isEmpty
           then println("No matching skills to update.".yellow)
           else {
-            val interactivity = if (GitClone.isStdinTty) Interactivity.Allowed else Interactivity.NotAllowed
             resolveScope(decideScope(targets, flagLocations, interactivity), "Updating") match {
               case Left(code) => sys.exit(code)
               case Right(locations) =>
-                updateTargets(targets.filter(s => locations.contains(s.location)), mode, interactivity)
+                updateTargets(
+                  targets.filter(s => locations.contains(s.location)),
+                  mode,
+                  interactivity,
+                  askLocalChange,
+                )
             }
           }
       }
     }
   }
 
-  private def updateTargets(targets: List[Skill], mode: UpdateMode, interactivity: Interactivity): Unit = {
+  private def updateTargets(
+    targets: List[Skill],
+    mode: UpdateMode,
+    interactivity: Interactivity,
+    askLocalChange: (Skill, SourceState) => LocalChangeChoice,
+  ): Unit = {
+    // The answer "Keep all remaining" or "Overwrite all remaining" applies to the skills that come after it.
+    var localChangeBulk = LocalChangeBulk.Undecided
+
+    /** Turn `KeepLocalChanges` into `Replace` when the user chooses to overwrite. Other decisions stay. */
+    def confirmLocalChanges(skill: Skill, decision: UpdateDecision): UpdateDecision = decision match {
+      case UpdateDecision.KeepLocalChanges(source) =>
+        val (action, nextBulk) =
+          resolveLocalChange(localChangeBulk, interactivity, () => askLocalChange(skill, source))
+        localChangeBulk = nextBulk
+        action match {
+          case LocalChangeAction.Overwrite => UpdateDecision.Replace
+          case LocalChangeAction.Keep => decision
+        }
+      case UpdateDecision.Replace | UpdateDecision.UpToDate => decision
+    }
+
     val missingMetadata       = List.newBuilder[String]
     val missingLocalSource    = List.newBuilder[String]
     val missingLocalSkillFile = List.newBuilder[String]
@@ -405,11 +545,8 @@ object Update {
           case Some(lp) =>
             val latest  = SkillHash.sourceDirectoryHash(lp).toOption
             val current = SkillHash.directoryHash(skill.path).toOption
-            decideUpdate(
-              mode,
-              sourceState(meta.sourceHash, latest),
-              localState(meta.installedHash, current)
-            ) match {
+            val local   = localState(meta.installedHash, current)
+            confirmLocalChanges(skill, decideUpdate(mode, sourceState(meta.sourceHash, latest), local)) match {
               case UpdateDecision.Replace =>
                 updateSkillFromDir(skill.path, lp)
                 reapplyRename(skill.path, meta)
@@ -419,7 +556,7 @@ object Update {
                   .withInstalledAt(now)
                   .withCheckedAt(checkedAtFor(skill.location, now))
                 SkillMetadata.writeInstalledSkillMetadata(skill.path, updatedMeta)
-                printResult(ResultStatus.Updated, skill, versionChange(meta.sourceHash, latest).some)
+                printResult(ResultStatus.Updated, skill, updatedDetail(meta.sourceHash, latest, local).some)
                 updatedSkills += skill.qualifiedName
                 if latest.isEmpty then versionUnknownSkills += skill.qualifiedName else ()
 
@@ -516,10 +653,10 @@ object Update {
                             .withRepoUrl(resolved.cloned.url.some)
                             .withAuthMethod(resolved.cloned.method.some)
                             .withBranch(resolved.branch)
-                          decideUpdate(
-                            mode,
-                            sourceState(meta.sourceHash, latest),
-                            localState(meta.installedHash, current),
+                          val local     = localState(meta.installedHash, current)
+                          confirmLocalChanges(
+                            skill,
+                            decideUpdate(mode, sourceState(meta.sourceHash, latest), local),
                           ) match {
                             case UpdateDecision.Replace =>
                               val now         = aiskills.core.utils.isoNow()
@@ -533,7 +670,7 @@ object Update {
                                   printResult(
                                     ResultStatus.Updated,
                                     skill,
-                                    versionChange(meta.sourceHash, latest).some,
+                                    updatedDetail(meta.sourceHash, latest, local).some,
                                   )
                                   updatedSkills += skill.qualifiedName
                                   if latest.isEmpty then versionUnknownSkills += skill.qualifiedName else ()
@@ -610,7 +747,9 @@ object Update {
 
     if localChangedList.nonEmpty then {
       println(s"Local changes (${localChangedList.length}): ${localChangedList.mkString(", ")}".yellow)
-      println("Run `aiskills update --force <skill-name>` to overwrite local changes.".dim)
+      println(
+        "Run `aiskills update --overwrite-local` to overwrite all local changes, or `aiskills update --overwrite-local <skill-name>` to overwrite some of them.".dim
+      )
     } else ()
 
     if versionUnknownList.nonEmpty then {
