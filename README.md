@@ -167,7 +167,7 @@ Accepting the switch records default-branch tracking for every skill checked aga
 ```
 ✅ Updated:       2020-hindsight-scala (global, Claude): ~/.claude/skills (1a2b3c4 → 5d6e7f8)
 🟩 Up to date:    pr-analysis (global, Claude): ~/.claude/skills
-🟨 Local changes: riper-5 (global, Claude): ~/.claude/skills (source unchanged)
+🟨 Local changes: riper-5 (global, Claude): ~/.claude/skills (source unchanged - use --overwrite-local to overwrite)
 🟥 Skipped:       foo (global, Claude): ~/.claude/skills (git clone failed)
 ```
 
@@ -178,12 +178,18 @@ Accepting the switch records default-branch tracking for every skill checked aga
 
 ### Overwriting local changes
 
-With terminal input, `update` asks for each skill with local changes:
+With terminal input, `update` asks for each skill with local changes whose source changed or whose source version is unknown:
 
 - **Keep** (default): keep the local changes.
 - **Overwrite**: replace the skill with the source.
-- **Keep all remaining**: keep the local changes of this skill and of all remaining skills.
-- **Overwrite all remaining**: overwrite this skill and all remaining skills with local changes.
+- **Keep all remaining**: keep the local changes of this skill and of all remaining skills that the prompt asks about.
+- **Overwrite all remaining**: overwrite this skill and all remaining skills that the prompt asks about.
+
+`update` does not ask about a skill with local changes whose source is unchanged. It keeps the skill, and the result line shows how to overwrite it:
+
+```
+🟨 Local changes: riper-5 (global, Claude): ~/.claude/skills (source unchanged - use --overwrite-local to overwrite)
+```
 
 Ctrl+C stops `update`. The skills that were updated before it stay updated, and the remaining skills are not changed. Without terminal input, the skills with local changes are kept.
 
